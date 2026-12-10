@@ -1,0 +1,182 @@
+/* ============================================================
+   BASE
+   ============================================================ */
+body {
+    font-family: ui-sans-serif, system-ui;
+}
+
+/* ============================================================
+   TABS
+   ============================================================ */
+.tab-active {
+    border-bottom: 2px solid #2563eb;
+    color: #2563eb;
+    font-weight: 600;
+}
+.tab-inactive {
+    border-bottom: 2px solid transparent;
+    color: #6b7280;
+}
+.tab-inactive:hover {
+    color: #374151;
+}
+
+/* ============================================================
+   CELLS
+   ============================================================ */
+.cell-error {
+    background-color: #fef2f2 !important;
+}
+.cell-warn {
+    background-color: #fffbeb !important;
+}
+[contenteditable]:focus {
+    outline: 2px solid #3b82f6;
+    border-radius: 2px;
+}
+
+/* ============================================================
+   MODAL
+   ============================================================ */
+.modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.4);
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+.modal {
+    background: white;
+    border-radius: 12px;
+    padding: 24px;
+    max-width: 540px;
+    width: 100%;
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+/* ============================================================
+   ENUM API DROPDOWN
+   ============================================================ */
+.enum-api-wrapper {
+    position: relative;
+}
+.enum-list {
+    display: none;
+}
+.enum-list:not(.hidden) {
+    display: block;
+}
+
+/* ============================================================
+   INPUT STYLES
+   ============================================================ */
+.input-base {
+    width: 100%;
+    padding: 4px 8px;
+    border-radius: 4px;
+    font-size: 0.875rem;
+}
+.input-base:focus {
+    outline: none;
+    ring: 2px solid #3b82f6;
+}
+.input-normal {
+    border: 1px solid #d1d5db;
+}
+.input-normal:focus {
+    border-color: #3b82f6;
+    box-shadow: 0 0 0 2px rgba(59,130,246,0.3);
+}
+.input-key {
+    border: 2px solid #fbbf24;
+    background-color: #fefce8;
+}
+.input-key:focus {
+    box-shadow: 0 0 0 2px rgba(251,191,36,0.3);
+}
+.input-readonly {
+    border: 1px solid #e5e7eb;
+    background-color: #f3f4f6;
+    color: #6b7280;
+    cursor: not-allowed;
+    font-family: monospace;
+}
+
+/* ============================================================
+   TOAST
+   ============================================================ */
+#toast-root {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    z-index: 9999;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    pointer-events: none;
+}
+.toast {
+    color: white;
+    padding: 12px 16px;
+    border-radius: 8px;
+    box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+    font-size: 14px;
+    max-width: 320px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    pointer-events: all;
+}
+.toast-success { background: #16a34a; }
+.toast-error   { background: #dc2626; }
+.toast-info    { background: #2563eb; }
+.toast-warn    { background: #d97706; }
+.toast-close {
+    background: none;
+    border: none;
+    color: white;
+    cursor: pointer;
+    font-size: 18px;
+    line-height: 1;
+    opacity: 0.8;
+    pointer-events: all;
+}
+.toast-close:hover { opacity: 1; }
+
+/* ============================================================
+   SCHEMA
+   ============================================================ */
+.schema-col-header {
+    cursor: pointer;
+    transition: background 0.15s;
+}
+.schema-col-header:hover {
+    background-color: #f9fafb;
+}
+
+/* ============================================================
+   EDITOR TABLE
+   ============================================================ */
+.row-pending  { background-color: #fff7ed; }
+.row-error    { background-color: #fef2f2; }
+.row-normal:hover { background-color: #f9fafb; }
+.col-error {
+    background-color: #fef2f2;
+    border-left: 2px solid #f87171;
+}
+.error-msg {
+    font-size: 12px;
+    color: #dc2626;
+    font-weight: 500;
+    background: #fee2e2;
+    border-radius: 4px;
+    padding: 2px 6px;
+    margin-top: 2px;
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+}

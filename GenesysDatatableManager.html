@@ -1,0 +1,2918 @@
+<!-- ver 0.00004 - PARTE 1/5: Config, Auth, API, Validation -->
+<!DOCTYPE html>
+<html lang="it">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Genesys Cloud Datatable Admin</title>
+    <script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
+    <script src="https://unpkg.com/fuse.js@7.0.0/dist/fuse.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+        <style>
+        body { font-family: ui-sans-serif, system-ui; }
+        .tab-active   { border-bottom: 2px solid #2563eb; color: #2563eb; font-weight:600; }
+        .tab-inactive { border-bottom: 2px solid transparent; color: #6b7280; }
+        .tab-inactive:hover { color: #374151; }
+        .cell-error { background-color: #fef2f2 !important; }
+        .cell-warn  { background-color: #fffbeb !important; }
+        [contenteditable]:focus { outline: 2px solid #3b82f6; border-radius: 2px; }
+        .modal-bg { position:fixed;inset:0;background:rgba(0,0,0,0.4);z-index:100;display:flex;align-items:center;justify-content:center; }
+        .modal    { background:white;border-radius:12px;padding:24px;max-width:520px;width:90%;max-height:90vh;overflow-y:auto; }
+        .enum-list { display: none; }
+        .enum-list.hidden { display: none; }
+        .enum-list:not(.hidden) { display: block; }
+        .enum-api-wrapper { position: relative; }
+            .enum-list {
+                position: absolute;
+                top: 100%;
+                left: 0;
+                right: 0;
+                z-index: 9000;
+                background: white;
+                border: 1px solid #e5e7eb;
+                border-radius: 8px;
+                box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+                max-height: 200px;
+                overflow-y: auto;
+                min-width: 250px;
+            }
+
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen">
+<div id="app" class="max-w-7xl mx-auto p-4">
+    <div class="flex items-center justify-center h-64">
+        <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+        <span class="ml-3 text-lg text-gray-600">Inizializzazione...</span>
+    </div>
+</div>
+<div id="modal-root"></div>
+<div id="toast-root" style="position:fixed;top:16px;right:16px;z-index:9999;display:flex;flex-direction:column;gap:8px;pointer-events:none;"></div>
+
+<script>
+'use strict';
+
+// ============================================================
+// CONFIG
+// ============================================================
+const DEFAULT_CLIENT_ID    = '3f58b8d4-f9e5-4107-a51b-84f8cc913af3';
+const DEFAULT_REGION       = 'mypurecloud.ie';
+const GENESYS_REDIRECT_URI = window.location.origin + window.location.pathname;
+const STORAGE_KEY          = 'genesys_dt_admin';
+
+function getGenesysClientId() {
+    return localStorage.getItem(STORAGE_KEY + '_client_id') || DEFAULT_CLIENT_ID;
+}
+function getGenesysRegion() {
+    return localStorage.getItem(STORAGE_KEY + '_region') || DEFAULT_REGION;
+}
+function getApiBase() {
+    return `https://api.${getGenesysRegion()}`;
+}
+
+// ============================================================
+// STATE
+// ============================================================
+const state = {
+    isAuthenticated  : false,
+    datatables       : [],
+    schemas          : JSON.parse(localStorage.getItem(STORAGE_KEY + '_schemas') || '{}'),
+    caches           : JSON.parse(localStorage.getItem(STORAGE_KEY + '_caches')  || '{}'),
+    cacheConfigs     : JSON.parse(localStorage.getItem(STORAGE_KEY + '_cacheconfigs') || JSON.stringify([
+        { label:'Queues',          endpoint:'/routing/queues' },
+        { label:'Users',           endpoint:'/users' },
+        { label:'Schedules',       endpoint:'/architect/schedules' },
+        { label:'Schedule Groups', endpoint:'/architect/schedulegroups' },
+        { label:'Flows',           endpoint:'/architect/flows' }
+    ])),
+    currentTable     : null,
+    currentTableDef  : null,
+    rows             : [],
+    pendingRows      : {},
+    activeTab        : 'datatables',
+    dtSearchTerm     : '',
+    rowSearchTerm    : '',
+    toasts           : [],
+    loading          : true,
+    csvPreview       : null,
+    rowsLoading      : false
+};
+
+// ============================================================
+// PKCE AUTH
+// ============================================================
+function generateCodeVerifier() {
+    const arr = new Uint8Array(32);
+    crypto.getRandomValues(arr);
+    return btoa(String.fromCharCode(...arr))
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+}
+
+async function generateCodeChallenge(verifier) {
+    const data = new TextEncoder().encode(verifier);
+    const hash = await crypto.subtle.digest('SHA-256', data);
+    return btoa(String.fromCharCode(...new Uint8Array(hash)))
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+}
+
+async function loginGenesys() {
+    const verifier  = generateCodeVerifier();
+    const challenge = await generateCodeChallenge(verifier);
+    localStorage.setItem('pkce_verifier', verifier);
+    const url = `https://login.${getGenesysRegion()}/oauth/authorize`
+        + `?response_type=code`
+        + `&client_id=${encodeURIComponent(getGenesysClientId())}`
+        + `&redirect_uri=${encodeURIComponent(GENESYS_REDIRECT_URI)}`
+        + `&code_challenge=${challenge}`
+        + `&code_challenge_method=S256`;
+    window.location.href = url;
+}
+
+async function exchangeCodeForToken(code) {
+    const verifier = localStorage.getItem('pkce_verifier');
+    if (!verifier) { showToast('error', 'PKCE verifier mancante – riprova'); return false; }
+    try {
+        const res = await fetch(`https://login.${getGenesysRegion()}/oauth/token`, {
+            method  : 'POST',
+            headers : { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body    : new URLSearchParams({
+                grant_type    : 'authorization_code',
+                code,
+                redirect_uri  : GENESYS_REDIRECT_URI,
+                client_id     : getGenesysClientId(),
+                code_verifier : verifier
+            })
+        });
+        const data = await res.json();
+        if (!data.access_token) throw new Error(data.error_description || 'Token non ricevuto');
+        localStorage.setItem('genesys_token',        data.access_token);
+        localStorage.setItem('genesys_token_expiry', Date.now() + (data.expires_in || 86400) * 1000);
+        localStorage.removeItem('pkce_verifier');
+        return true;
+    } catch(e) {
+        showToast('error', '❌ Auth error: ' + e.message);
+        return false;
+    }
+}
+
+async function checkGenesysAuth() {
+    const params = new URLSearchParams(window.location.search);
+    const code   = params.get('code');
+    if (code) {
+        const ok = await exchangeCodeForToken(code);
+        window.history.replaceState({}, document.title, window.location.pathname);
+        if (!ok) { state.loading = false; render(); return; }
+        state.isAuthenticated = true;
+    } else {
+        const token  = localStorage.getItem('genesys_token');
+        const expiry = localStorage.getItem('genesys_token_expiry');
+        if (token && expiry && Date.now() < parseInt(expiry)) {
+            state.isAuthenticated = true;
+        } else {
+            localStorage.removeItem('genesys_token');
+            localStorage.removeItem('genesys_token_expiry');
+            state.isAuthenticated = false;
+            state.loading = false;
+            render();
+            return;
+        }
+    }
+    if (state.isAuthenticated) {
+        try { await loadDatatables(); } catch(e) { showToast('error', 'Errore datatables: ' + e.message); }
+        // Auto-refresh cache all'avvio (silenzioso)
+        for (const cfg of state.cacheConfigs) {
+            refreshCacheEndpoint(cfg.endpoint, cfg.label, false).catch(() => {});
+        }
+    }
+    state.loading = false;
+    render();
+}
+
+function doLogout() {
+    localStorage.removeItem('genesys_token');
+    localStorage.removeItem('genesys_token_expiry');
+    state.isAuthenticated = false;
+    state.datatables = [];
+    state.currentTable = null;
+    state.currentTableDef = null;
+    state.rows = [];
+    state.pendingRows = {};
+    render();
+}
+
+// ============================================================
+// API HELPERS
+// ============================================================
+async function apiFetch(path, opts = {}, retryCount = 0) {
+    const token = localStorage.getItem('genesys_token');
+    const url   = path.startsWith('http') ? path : getApiBase() + path;
+    const res   = await fetch(url, {
+        ...opts,
+        headers: {
+            'Authorization' : `Bearer ${token}`,
+            'Content-Type'  : 'application/json',
+            ...(opts.headers || {})
+        }
+    });
+    if (res.status === 401) {
+        localStorage.removeItem('genesys_token');
+        localStorage.removeItem('genesys_token_expiry');
+        state.isAuthenticated = false;
+        showToast('error', 'Sessione scaduta, effettua nuovamente il login');
+        render();
+        return null;
+    }
+    if (res.status === 429 && retryCount < 3) {
+        const retryAfter = parseInt(res.headers.get('Retry-After') || '2', 10);
+        await new Promise(r => setTimeout(r, (retryAfter * 1000) + 200));
+        return apiFetch(path, opts, retryCount + 1);
+    }
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.message || res.statusText);
+    }
+    if (res.status === 204) return null;
+    return res.json();
+}
+
+async function apiFetchAll(path, entityKey = 'entities', pageSize = 100) {
+    let all = [], pageNumber = 1, totalPages = 1;
+
+    while (pageNumber <= totalPages) {
+        const sep  = path.includes('?') ? '&' : '?';
+        const data = await apiFetch(`${path}${sep}pageSize=${pageSize}&pageNumber=${pageNumber}`);
+        if (!data) break;
+
+        all        = all.concat(data[entityKey] || []);
+        // Usa pageCount se disponibile, altrimenti calcola da total
+        totalPages = data.pageCount
+            || Math.ceil((data.total || data.count || all.length) / pageSize)
+            || 1;
+
+        // Safety: se non ci sono entità in questa pagina, fermati
+        if (!data[entityKey] || data[entityKey].length === 0) break;
+        // Safety: se abbiamo già tutto
+        if (data.total && all.length >= data.total) break;
+
+        pageNumber++;
+        if (pageNumber > 50) break; // hard cap
+    }
+    return all;
+}
+
+
+// ============================================================
+// DATA OPERATIONS
+// ============================================================
+async function loadDatatables() {
+    state.datatables = await apiFetchAll('/api/v2/flows/datatables?expand=schema', 'entities', 100);
+}
+
+async function loadTableDef(tableId) {
+    const data = await apiFetch(`/api/v2/flows/datatables/${tableId}?expand=schema`);
+    state.currentTableDef = data;
+    return data;
+}
+
+async function loadRows(tableId) {
+    state.rowsLoading = true;
+    try {
+        state.rows        = await apiFetchAll(`/api/v2/flows/datatables/${tableId}/rows?showbrief=false`, 'entities', 500);
+        state.pendingRows = {};
+    } catch(e) {
+        showToast('error', 'Errore caricamento righe: ' + e.message);
+    } finally {
+        state.rowsLoading = false;
+    }
+}
+
+function coerceRowTypes(row) {
+    const cols   = getTableColumns();
+    const result = Object.assign({}, row);
+
+    cols.forEach(col => {
+        const val = result[col.name];
+
+        if (val === '' || val == null) {
+            if (col.type === 'number' || col.type === 'integer') {
+                delete result[col.name];
+            }
+            return;
+        }
+        if (col.type === 'number') {
+            const num = parseFloat(val);
+            if (!isNaN(num)) result[col.name] = num;
+        } else if (col.type === 'integer') {
+            const num = parseInt(val, 10);
+            if (!isNaN(num)) result[col.name] = num;
+        } else if (col.type === 'boolean') {
+            result[col.name] = val === true || val === 'true';
+        }
+    });
+    return result;
+}
+
+
+
+async function saveRow(tableId, row, isNew = false) {
+    const keyColName = getKeyColName();
+    const key        = row[keyColName];
+    const coerced    = coerceRowTypes(row);
+
+    if (isNew) {
+        return apiFetch('/api/v2/flows/datatables/' + tableId + '/rows', {
+            method : 'POST',
+            body   : JSON.stringify(coerced)
+        });
+    }
+
+    if (!key) {
+        throw new Error('Chiave primaria mancante, impossibile salvare');
+    }
+
+    return apiFetch(
+        '/api/v2/flows/datatables/' + tableId + '/rows/' + encodeURIComponent(key),
+        {
+            method : 'PUT',
+            body   : JSON.stringify(coerced)
+        }
+    );
+}
+
+
+async function deleteRow(tableId, key) {
+    return apiFetch(`/api/v2/flows/datatables/${tableId}/rows/${encodeURIComponent(key)}`, {
+        method: 'DELETE'
+    });
+}
+
+const _refreshing = {};  // flag globale anti-loop
+
+async function refreshCacheEndpoint(endpoint, label, showMsg = true) {
+    if (_refreshing[endpoint]) return;  // già in corso, skip
+    _refreshing[endpoint] = true;
+    try {
+        if (showMsg) showToast('info', 'Refresh ' + label + '...');
+        const items = await apiFetchAll('/api/v2' + endpoint);
+        state.caches[endpoint] = {
+            label,
+            items     : items.map(i => ({ id: i.id, name: i.name || i.displayName || i.id })),
+            refreshed : new Date().toISOString()
+        };
+        saveState();
+        if (showMsg) showToast('success', label + ': ' + state.caches[endpoint].items.length + ' elementi');
+        render();
+    } catch(e) {
+        if (showMsg) showToast('error', 'Errore refresh ' + label + ': ' + e.message);
+    } finally {
+        _refreshing[endpoint] = false;
+    }
+}
+
+
+// ============================================================
+// CLEAR VALIDATION TYPE
+// Rimuove tutte le regole esclusive prima di impostarne una nuova
+// ============================================================
+function clearValidationType(colName, newType = null) {
+    const tableId = state.currentTable?.id;
+    if (!tableId) return;
+    if (!state.schemas[tableId]) state.schemas[tableId] = {};
+    
+    const colDef = getTableColumns().find(c => c.name === colName);
+    
+    if (!state.schemas[tableId][colName]) {
+        state.schemas[tableId][colName] = { 
+            type  : colDef?.type || 'string', 
+            rules : {} 
+        };
+    }
+
+    const col     = state.schemas[tableId][colName];
+    const wasRequired = col.rules?.required;
+
+    // Azzera TUTTE le regole esclusive
+    col.rules = {};
+
+    // Ripristina required se era presente
+    if (wasRequired) col.rules.required = true;
+
+    // Forza required sulla key
+    if (colDef?.key) col.rules.required = true;
+
+    // Imposta subito un segnaposto per il nuovo tipo
+    // così buildSchemaColBody sa quale sezione espandere
+    switch(newType) {
+        case 'length':
+            col.rules._activeType = 'length';
+            break;
+        case 'regexp':
+            col.rules._activeType = 'regexp';
+            break;
+        case 'enumStatic':
+            col.rules._activeType = 'enumStatic';
+            break;
+        case 'enumApi':
+            col.rules._activeType = 'enumApi';
+            break;
+        case 'minmax':                         
+            col.rules._activeType = 'minmax';
+            break;
+        case 'date':
+            col.rules.isDate      = true;
+            break;
+        case 'datetime':
+            col.rules.isDatetime  = true;
+            break;
+        // 'none': nessun segnaposto
+    }
+
+    state.schemas[tableId][colName] = col;
+    saveState();
+    render();
+}
+
+
+// ============================================================
+// VALIDATEVALUE — aggiornato con minLen e datetime
+// ============================================================
+function validateValue(value, colSchema) {
+    if (!colSchema || !colSchema.rules) return { valid: true, errors: [] };
+    const { type, rules } = colSchema;
+    const errors  = [];
+    const isEmpty = value === '' || value == null;
+
+    if (rules.required && isEmpty) {
+        errors.push('Campo obbligatorio');
+        return { valid: false, errors };
+    }
+    if (isEmpty) return { valid: true, errors: [] };
+
+    if (type === 'string') {
+        // Lunghezza minima
+        if (rules.minLen != null && String(value).length < rules.minLen)
+            errors.push('Minimo ' + rules.minLen + ' caratteri (attuale: ' + String(value).length + ')');
+        // Lunghezza massima
+        if (rules.maxLen != null && String(value).length > rules.maxLen)
+            errors.push('Massimo ' + rules.maxLen + ' caratteri (attuale: ' + String(value).length + ')');
+        // Regexp
+        if (rules.regexp) {
+            try {
+                if (!new RegExp(rules.regexp).test(String(value)))
+                    errors.push('Pattern non valido: ' + rules.regexp);
+            } catch(e) {
+                errors.push('Regexp non valida: ' + e.message);
+            }
+        }
+        // Enum statico
+        if (rules.enumStatic?.length && !rules.enumStatic.includes(String(value)))
+            errors.push('Valore non ammesso. Valori validi: ' + rules.enumStatic.join(', '));
+        // Enum API (GUID)
+        if (rules.enumApi) {
+            const cache = state.caches[rules.enumApi];
+            if (cache?.items) {
+                const found = cache.items.find(i => i.id === value || i.name === value);
+                if (!found) errors.push('Valore non trovato in ' + (cache.label || rules.enumApi));
+            }
+        }
+        // Data
+        if (rules.isDate) {
+            const dateRx = /^\d{4}-\d{2}-\d{2}$/;
+            if (!dateRx.test(String(value)) || isNaN(Date.parse(value)))
+                errors.push('Data non valida — formato atteso: YYYY-MM-DD');
+        }
+        // Datetime ISO-8601
+        if (rules.isDatetime) {
+            // Accetta formati ISO-8601 validi
+            const isValid = !isNaN(Date.parse(String(value)))
+                && String(value).includes('T');
+            if (!isValid)
+                errors.push('Datetime non valido — formato atteso: YYYY-MM-DDTHH:mm:ss.sssZ');
+        }
+
+    }
+
+    if (type === 'number' || type === 'integer') {
+        const num = Number(value);
+        if (isNaN(num)) {
+            errors.push('Deve essere un numero');
+        } else {
+            if (rules.min != null && num < rules.min)
+                errors.push('Valore minimo: ' + rules.min);
+            if (rules.max != null && num > rules.max)
+                errors.push('Valore massimo: ' + rules.max);
+            if (rules.regexp) {
+                try {
+                    if (!new RegExp(rules.regexp).test(String(value)))
+                        errors.push('Pattern non valido: ' + rules.regexp);
+                } catch(e) {
+                    errors.push('Regexp non valida: ' + e.message);
+                }
+            }
+            if (rules.enumStatic?.length) {
+                const numList = rules.enumStatic.map(Number);
+                if (!numList.includes(num))
+                    errors.push('Valore non ammesso. Valori validi: ' + rules.enumStatic.join(', '));
+            }
+        }
+    }
+
+    return { valid: errors.length === 0, errors };
+}
+
+
+function validateRow(row) {
+    const schema = state.schemas[state.currentTable && state.currentTable.id];
+    if (!schema) return {};
+    const result = {};
+    for (const col in schema) {
+        result[col] = validateValue(row[col], schema[col]);
+    }
+    return result;
+}
+
+function validateAllRows() {
+    const results = {};
+    for (const row of state.rows) {
+        const key = getRowKey(row);
+        results[key] = validateRow(row);
+    }
+    return results;
+}
+
+function rowHasErrors(row) {
+    const v = validateRow(row);
+    return Object.values(v).some(r => !r.valid);
+}
+
+// ============================================================
+// CACHE HELPERS
+// ============================================================
+function cacheNameForId(endpoint, id) {
+    if (!id) return '';
+    const cache = state.caches[endpoint];
+    if (!cache || !cache.items) return id;
+    const item = cache.items.find(i => i.id === id);
+    return item ? item.name : id;
+}
+
+function cacheSearch(endpoint, query) {
+    const cache = state.caches[endpoint];
+    if (!cache || !cache.items) return [];
+    if (!query || query.trim() === '') return cache.items.slice(0, 30);
+    const fuse = new Fuse(cache.items, { keys: ['name'], threshold: 0.4 });
+    return fuse.search(query.trim()).map(r => r.item).slice(0, 30);
+}
+
+function getCacheOptions(endpoint) {
+    const cache = state.caches[endpoint];
+    return (cache && cache.items) ? cache.items : [];
+}
+
+// ============================================================
+// STATE PERSISTENCE
+// ============================================================
+function saveState() {
+    localStorage.setItem(STORAGE_KEY + '_schemas',      JSON.stringify(state.schemas));
+    localStorage.setItem(STORAGE_KEY + '_caches',       JSON.stringify(state.caches));
+    localStorage.setItem(STORAGE_KEY + '_cacheconfigs', JSON.stringify(state.cacheConfigs));
+}
+
+function saveSchema(tableId, schema) {
+    // Pulisce _activeType prima di salvare
+    const clean = JSON.parse(JSON.stringify(schema));
+    for (const col in clean) {
+        if (clean[col].rules?._activeType) {
+            delete clean[col].rules._activeType;
+        }
+    }
+    state.schemas[tableId] = clean;
+    saveState();
+    showToast('success', '✅ Schema salvato');
+}
+
+
+// ============================================================
+// TABLE COLUMNS HELPER
+// ============================================================
+function getTableColumns() {
+    if (!state.currentTableDef) return [];
+    const props = state.currentTableDef.schema?.properties || {};
+    return Object.entries(props)
+        .map(([name, def]) => ({
+            name         : name,           // ← chiave API 
+            type         : def.type || 'string',
+            key          : def['$key'] === true || name === 'key',
+            title        : def.title || name,  
+            displayOrder : def.displayOrder ?? 999,
+            default      : def.default ?? null
+        }))
+        .sort((a, b) => a.displayOrder - b.displayOrder);
+}
+
+
+function getRowKey(row) {
+    const cols   = getTableColumns();
+    const keyCol = cols.find(function(c) { return c.key; });
+    if (keyCol) return row[keyCol.name] != null ? String(row[keyCol.name]) : '';
+    return row['key'] != null ? String(row['key']) : (row['id'] != null ? String(row['id']) : '');
+}
+
+function getKeyColName() {
+    const cols   = getTableColumns();
+    const keyCol = cols.find(function(c) { return c.key; });
+    return keyCol ? keyCol.name : 'key';
+}
+
+function safeId(str) {
+    return String(str).replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+// ============================================================
+// TOAST
+// ============================================================
+function showToast(type, msg) {
+    const id = Date.now() + Math.random();
+    state.toasts.push({ id: id, type: type, msg: msg });
+    renderToasts();
+    setTimeout(function() {
+        state.toasts = state.toasts.filter(function(t) { return t.id !== id; });
+        renderToasts();
+    }, 4000);
+}
+
+function renderToasts() {
+    const colors = {
+        success : 'background:#16a34a',
+        error   : 'background:#dc2626',
+        info    : 'background:#2563eb',
+        warn    : 'background:#d97706'
+    };
+    const el = document.getElementById('toast-root');
+    if (!el) return;
+    el.innerHTML = state.toasts.map(function(t) {
+        return '<div style="' + (colors[t.type] || 'background:#374151') + ';color:white;padding:12px 16px;border-radius:8px;box-shadow:0 4px 6px rgba(0,0,0,0.1);font-size:14px;max-width:320px;display:flex;align-items:flex-start;gap:8px;margin-bottom:8px;">'
+            + '<span style="flex:1">' + t.msg + '</span>'
+            + '<button onclick="dismissToast(' + t.id + ')" style="background:none;border:none;color:white;cursor:pointer;font-size:18px;line-height:1;opacity:0.8;">&times;</button>'
+            + '</div>';
+    }).join('');
+}
+
+function dismissToast(id) {
+    state.toasts = state.toasts.filter(function(t) { return t.id !== id; });
+    renderToasts();
+}
+
+// ============================================================
+// MODAL
+// ============================================================
+function showModal(html) {
+    const root = document.getElementById('modal-root');
+    if (!root) return;
+    root.innerHTML = '<div id="modal-overlay" style="position:fixed;inset:0;background:rgba(0,0,0,0.4);z-index:100;display:flex;align-items:center;justify-content:center;padding:16px;">'
+        + '<div style="background:white;border-radius:12px;padding:24px;max-width:540px;width:100%;max-height:90vh;overflow-y:auto;">'
+        + html
+        + '</div></div>';
+    document.getElementById('modal-overlay').addEventListener('click', function(e) {
+        if (e.target.id === 'modal-overlay') closeModal();
+    });
+}
+
+function closeModal() {
+    const root = document.getElementById('modal-root');
+    if (root) root.innerHTML = '';
+}
+
+// ============================================================
+// CSV HELPERS
+// ============================================================
+function parseCSV(file) {
+    return new Promise(function(resolve, reject) {
+        Papa.parse(file, {
+            header        : true,
+            skipEmptyLines: true,
+            complete      : function(results) { resolve(results); },
+            error         : function(err)     { reject(err); }
+        });
+    });
+}
+
+async function handleCSVUpload(file) {
+    try {
+        const results = await parseCSV(file);
+        const cols    = getTableColumns();
+        const schema  = state.schemas[state.currentTable && state.currentTable.id] || {};
+        const errors  = [];
+        const valid   = [];
+
+        results.data.forEach(function(row, idx) {
+            const rowErrors = [];
+            const mapped    = {};
+            for (const col of cols) {
+                const val      = row[col.name] != null ? row[col.name]
+                               : row[col.title] != null ? row[col.title] : '';
+                mapped[col.name] = val;
+                const colSchema  = schema[col.name];
+                if (colSchema) {
+                    const v = validateValue(val, colSchema);
+                    if (!v.valid) {
+                        rowErrors.push({ col: col.name, errors: v.errors });
+                    }
+                }
+            }
+            if (rowErrors.length > 0) {
+                errors.push({ rowIndex: idx + 1, row: mapped, errors: rowErrors });
+            } else {
+                valid.push(mapped);
+            }
+        });
+
+        state.csvPreview = {
+            headers  : cols.map(function(c) { return c.name; }),
+            valid    : valid,
+            errors   : errors,
+            fileName : file.name
+        };
+        render();
+    } catch(e) {
+        showToast('error', 'Errore parsing CSV: ' + e.message);
+    }
+}
+
+async function confirmCSVImport() {
+    if (!state.csvPreview || !state.csvPreview.valid.length) return;
+    const tableId = state.currentTable.id;
+    let ok = 0, fail = 0;
+    showToast('info', 'Import ' + state.csvPreview.valid.length + ' righe...');
+    for (const row of state.csvPreview.valid) {
+        try {
+            await saveRow(tableId, row, true);
+            ok++;
+        } catch(e) {
+            fail++;
+        }
+        // Breve pausa anti rate-limit per import massivi
+        await new Promise(r => setTimeout(r, 120));
+    }
+    showToast(fail === 0 ? 'success' : 'warn',
+        'Import completato: ' + ok + ' OK' + (fail > 0 ? ', ' + fail + ' errori' : ''));
+    state.csvPreview = null;
+    await loadRows(tableId);
+    render();
+}
+
+function exportCSV() {
+    if (!state.currentTable || !state.rows.length) {
+        showToast('warn', 'Nessuna riga da esportare');
+        return;
+    }
+    const cols = getTableColumns().map(c => c.name);
+    let rows = state.rows;
+    if (state.rowSearchTerm) {
+        const term = state.rowSearchTerm.toLowerCase();
+        rows = rows.filter(row =>
+            Object.values(row).some(v => String(v).toLowerCase().includes(term))
+        );
+    }
+    const exportData = rows.map(r => {
+        const obj = {};
+        cols.forEach(c => { obj[c] = r[c] ?? ''; });
+        return obj;
+    });
+    const csv = Papa.unparse(exportData, { columns: cols });
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${state.currentTable.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('success', `✅ Esportate ${exportData.length} righe in CSV`);
+}
+
+
+// ============================================================
+// RENDER ENGINE - STRUTTURA PRINCIPALE
+// ============================================================
+function render() {
+    const app = document.getElementById('app');
+    if (!app) return;
+
+    if (state.loading) {
+        app.innerHTML = `
+            <div class="flex items-center justify-center h-64">
+                <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+                <span class="ml-3 text-lg text-gray-600">Caricamento...</span>
+            </div>`;
+        return;
+    }
+
+    if (!state.isAuthenticated) {
+        app.innerHTML = buildLoginPage();
+        attachEvents();
+        return;
+    }
+
+    app.innerHTML = `
+        <div class="bg-white shadow-sm rounded-xl overflow-hidden">
+            ${buildHeader()}
+            ${buildTabs()}
+            <div class="p-6">
+                ${state.activeTab === 'datatables' ? buildDatatablesPage()
+                : state.activeTab === 'cache'      ? buildCachePage()
+                : state.activeTab === 'schema'     ? buildSchemaPage()
+                : state.activeTab === 'editor'     ? buildEditorPage()
+                : '<p class="text-gray-400">Tab non trovato</p>'}
+            </div>
+        </div>`;
+
+    // NON serve più delete app._eventsAttached
+    attachEvents();
+    renderToasts();
+}
+
+
+
+// ============================================================
+// LOGIN PAGE
+// ============================================================
+function saveAuthSettings() {
+    const regionEl   = document.getElementById('cfg-region');
+    const clientIdEl = document.getElementById('cfg-client-id');
+    if (regionEl && regionEl.value.trim()) {
+        localStorage.setItem(STORAGE_KEY + '_region', regionEl.value.trim());
+    }
+    if (clientIdEl && clientIdEl.value.trim()) {
+        localStorage.setItem(STORAGE_KEY + '_client_id', clientIdEl.value.trim());
+    }
+    showToast('success', '✅ Configurazione OAuth salvata');
+    render();
+}
+
+function buildLoginPage() {
+    const currentRegion   = getGenesysRegion();
+    const currentClientId = getGenesysClientId();
+    return `
+        <div class="max-w-md mx-auto mt-16 bg-white shadow-xl rounded-xl p-8 text-center">
+            <div class="text-5xl mb-4">☁️</div>
+            <h2 class="text-2xl font-bold text-gray-900 mb-2">Genesys Datatable Admin</h2>
+            <p class="text-gray-500 text-sm mb-6">Autenticazione OAuth PKCE richiesta</p>
+            <button onclick="loginGenesys()"
+                class="w-full bg-blue-600 text-white py-3 px-4 rounded-lg font-medium hover:bg-blue-700 transition">
+                🔐 Login con Genesys Cloud
+            </button>
+            <p class="text-xs text-gray-400 mt-3">${currentRegion}</p>
+
+            <details class="mt-6 text-left border-t border-gray-100 pt-4">
+                <summary class="text-xs font-medium text-gray-500 cursor-pointer hover:text-gray-700 select-none">
+                    ⚙️ Configurazione OAuth (Region / Client ID)
+                </summary>
+                <div class="mt-3 space-y-3">
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Genesys Region</label>
+                        <input id="cfg-region" type="text" value="${currentRegion}"
+                            placeholder="es: mypurecloud.ie"
+                            class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs font-mono">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-medium text-gray-600 mb-1">OAuth Client ID (PKCE)</label>
+                        <input id="cfg-client-id" type="text" value="${currentClientId}"
+                            class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs font-mono">
+                    </div>
+                    <button onclick="saveAuthSettings()"
+                        class="w-full py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium rounded-lg transition">
+                        💾 Salva impostazioni
+                    </button>
+                </div>
+            </details>
+        </div>`;
+}
+
+// ============================================================
+// HEADER
+// ============================================================
+function buildHeader() {
+    const expiry  = localStorage.getItem('genesys_token_expiry');
+    const minLeft = expiry ? Math.max(0, Math.round((parseInt(expiry) - Date.now()) / 60000)) : 0;
+    return `
+        <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 bg-white">
+            <div class="flex items-center gap-3">
+                <span class="text-2xl">☁️</span>
+                <div>
+                    <h1 class="text-lg font-bold text-gray-900 leading-tight">Genesys Datatable Admin</h1>
+                    <p class="text-xs text-gray-400">${getGenesysRegion()}
+                        ${state.currentTable ? ` · <span class="text-blue-500">${state.currentTable.name}</span>` : ''}
+                    </p>
+                </div>
+            </div>
+            <div class="flex items-center gap-2">
+                <span class="genesys-auth-badge hidden sm:inline text-xs px-2 py-1 bg-green-50 text-green-700 rounded-full border border-green-200">
+                    ✅ Autenticato · ${minLeft}min
+                </span>
+                <button onclick="doLogout()"
+                    class="text-xs px-3 py-1.5 text-red-600 hover:bg-red-50 rounded-lg border border-red-200 transition">
+                    Logout
+                </button>
+            </div>
+        </div>`;
+}
+
+// ============================================================
+// TABS
+// ============================================================
+function buildTabs() {
+    const tabs = [
+        { id:'datatables', icon:'📋', label:'Datatables',
+          badge: state.datatables.length || null },
+        { id:'cache',      icon:'⚡', label:'Cache API',
+          badge: Object.keys(state.caches).length || null },
+        ...(state.currentTable ? [
+            { id:'schema', icon:'🔧', label:'Schema' },
+            { id:'editor', icon:'✏️',  label:'Editor',
+              badge: state.rows.length || null }
+        ] : [])
+    ];
+
+    return `
+        <nav class="flex px-4 gap-0 border-b border-gray-100 bg-white overflow-x-auto">
+            ${tabs.map(t => `
+                <button
+                    data-action="tab" data-value="${t.id}"
+                    class="flex items-center gap-1.5 py-3 px-4 text-sm font-medium whitespace-nowrap transition
+                        ${state.activeTab === t.id ? 'tab-active' : 'tab-inactive'}">
+                    <span>${t.icon}</span>
+                    <span>${t.label}</span>
+                    ${t.badge != null ? `
+                        <span class="text-xs px-1.5 py-0.5 rounded-full
+                            ${state.activeTab === t.id
+                                ? 'bg-blue-100 text-blue-700'
+                                : 'bg-gray-100 text-gray-500'}">
+                            ${t.badge}
+                        </span>` : ''}
+                </button>`).join('')}
+        </nav>`;
+}
+
+// ============================================================
+// DATATABLES PAGE
+// ============================================================
+function buildDatatablesPage() {
+    const filtered = state.datatables.filter(dt =>
+        dt.name.toLowerCase().includes(state.dtSearchTerm.toLowerCase())
+    );
+
+    return `
+        <div class="space-y-4">
+            <!-- toolbar -->
+            <div class="flex flex-col sm:flex-row gap-3">
+                <div class="relative flex-1">
+                    <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm">🔍</span>
+                    <input id="dt-search"
+                        type="text"
+                        placeholder="Cerca datatable..."
+                        value="${state.dtSearchTerm}"
+                        class="w-full pl-9 pr-4 py-2 border border-gray-300 rounded-lg text-sm
+                               focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                </div>
+                <button data-action="refresh-datatables"
+                    class="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white text-sm font-medium
+                           rounded-lg hover:bg-blue-700 transition whitespace-nowrap">
+                    🔄 Refresh
+                </button>
+            </div>
+
+            <!-- tabella -->
+            <div class="overflow-x-auto rounded-lg border border-gray-200">
+                <table class="min-w-full divide-y divide-gray-200 text-sm">
+                    <thead class="bg-gray-50">
+                        <tr>
+                            <th class="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Nome</th>
+                            <th class="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider hidden md:table-cell">ID</th>
+                            <th class="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider hidden lg:table-cell">Colonne</th>
+                            <th class="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider hidden lg:table-cell">Chiave</th>
+                            <th class="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Schema</th>
+                            <th class="px-4 py-3 text-right text-xs font-semibold text-gray-500 uppercase tracking-wider">Azioni</th>
+                        </tr>
+                    </thead>
+                    <tbody class="bg-white divide-y divide-gray-100">
+                        ${filtered.length === 0
+                            ? `<tr><td colspan="6" class="px-4 py-8 text-center text-gray-400">Nessuna datatable trovata</td></tr>`
+                            : filtered.map(dt => buildDatatableRow(dt)).join('')
+                        }
+                    </tbody>
+                </table>
+            </div>
+
+            ${filtered.length > 0 ? `
+                <p class="text-xs text-gray-400 text-right">
+                    ${filtered.length} di ${state.datatables.length} datatable
+                </p>` : ''}
+        </div>`;
+}
+
+function buildDatatableRow(dt) {
+    const hasSchema  = !!state.schemas[dt.id];
+    const props       = dt.schema?.properties || {};
+    const colCount   = dt.schema?.properties
+        ? Object.keys(dt.schema.properties).length
+        : '—';
+// Trova il campo key
+    const keyField   = Object.entries(props).find(([name, def]) =>
+        def['$key'] === true || name === 'key'
+    );
+    const keyName    = keyField
+        ? (keyField[1].title || keyField[0])
+        : '—';
+
+    const description = dt.description || '';
+
+    return `
+        <tr class="hover:bg-gray-50 transition">
+            <td class="px-4 py-3">
+                <div class="font-medium text-gray-900 text-sm">${dt.name}</div>
+                ${description
+                    ? `<div class="text-xs text-gray-400 mt-0.5">${description}</div>`
+                    : ''}
+            </td>
+            <td class="px-4 py-3 text-sm text-gray-500 hidden md:table-cell">
+                <span title="${dt.id}" class="font-mono">${dt.id.slice(0,8)}…</span>
+            </td>
+            <td class="px-4 py-3 text-sm text-gray-500 hidden lg:table-cell">
+                ${colCount}
+            </td>
+            <td class="px-4 py-3 hidden lg:table-cell">
+                <span class="text-xs px-2 py-0.5 bg-yellow-50 text-yellow-700
+                             border border-yellow-200 rounded-full font-mono">
+                    🔑 ${keyName}
+                </span>
+            </td>
+            <td class="px-4 py-3">
+                ${hasSchema
+                    ? `<span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
+                                   bg-green-50 text-green-700 rounded-full border border-green-200">
+                           ✅ Configurato
+                       </span>`
+                    : `<span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
+                                   bg-yellow-50 text-yellow-700 rounded-full border border-yellow-200">
+                           ⚠️ Non configurato
+                       </span>`
+                }
+            </td>
+            <td class="px-4 py-3 text-right">
+                <div class="flex items-center justify-end gap-2">
+                    <button data-action="open-schema" data-value="${dt.id}"
+                        class="text-xs px-3 py-1.5 text-purple-600 hover:bg-purple-50
+                               border border-purple-200 rounded-lg transition">
+                        🔧 Schema
+                    </button>
+                    <button data-action="open-editor" data-value="${dt.id}"
+                        class="text-xs px-3 py-1.5 text-blue-600 hover:bg-blue-50
+                               border border-blue-200 rounded-lg transition">
+                        ✏️ Editor
+                    </button>
+                </div>
+            </td>
+        </tr>`;
+}
+
+// ============================================================
+// CACHE PAGE
+// ============================================================
+function buildCachePage() {
+    return `
+        <div class="space-y-6">
+
+            <!-- Aggiungi endpoint -->
+            <div class="bg-gray-50 rounded-xl p-4 border border-gray-200">
+                <h3 class="text-sm font-semibold text-gray-700 mb-3">➕ Aggiungi endpoint cache</h3>
+                <div class="flex flex-col sm:flex-row gap-2">
+                    <input id="new-cache-label"
+                        placeholder="Label (es: Queues)"
+                        class="flex-1 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500">
+                    <input id="new-cache-endpoint"
+                        placeholder="/routing/queues"
+                        class="flex-2 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 font-mono">
+                    <button data-action="add-cache-config"
+                        class="px-4 py-2 bg-green-600 text-white text-sm font-medium rounded-lg hover:bg-green-700 transition whitespace-nowrap">
+                        Aggiungi
+                    </button>
+                </div>
+            </div>
+
+            <!-- Lista cache configurate -->
+            <div class="space-y-3">
+                ${state.cacheConfigs.map((cfg, idx) => buildCacheCard(cfg, idx)).join('')}
+            </div>
+        </div>`;
+}
+
+function buildCacheCard(cfg, idx) {
+    const cached   = state.caches[cfg.endpoint];
+    const count    = cached?.items?.length ?? null;
+    const refreshed = cached?.refreshed
+        ? new Date(cached.refreshed).toLocaleString('it-IT')
+        : null;
+
+    // Preview primi 5 elementi
+    const preview = cached?.items?.slice(0, 5) || [];
+
+    return `
+        <div class="bg-white rounded-xl border border-gray-200 overflow-hidden">
+            <!-- card header -->
+            <div class="flex items-center justify-between px-5 py-3 bg-gray-50 border-b border-gray-100">
+                <div class="flex items-center gap-3">
+                    <span class="text-base">⚡</span>
+                    <div>
+                        <span class="font-semibold text-gray-800 text-sm">${cfg.label}</span>
+                        <span class="ml-2 font-mono text-xs text-gray-400">/api/v2${cfg.endpoint}</span>
+                    </div>
+                    ${count != null
+                        ? `<span class="text-xs px-2 py-0.5 bg-blue-50 text-blue-700 rounded-full border border-blue-100">${count} elementi</span>`
+                        : `<span class="text-xs px-2 py-0.5 bg-gray-100 text-gray-500 rounded-full">Non caricato</span>`
+                    }
+                </div>
+                <div class="flex items-center gap-2">
+                    <button data-action="refresh-cache" data-value="${idx}"
+                        class="text-xs px-3 py-1.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition">
+                        🔄 Refresh
+                    </button>
+                    <button data-action="remove-cache-config" data-value="${idx}"
+                        class="text-xs px-3 py-1.5 text-red-500 hover:bg-red-50 border border-red-200 rounded-lg transition">
+                        🗑️
+                    </button>
+                </div>
+            </div>
+
+            <!-- preview -->
+            ${cached ? `
+                <div class="px-5 py-3">
+                    ${refreshed ? `<p class="text-xs text-gray-400 mb-2">Aggiornato: ${refreshed}</p>` : ''}
+                    <div class="flex flex-wrap gap-2">
+                        ${preview.map(item => `
+                            <span class="inline-flex items-center gap-1 text-xs px-2 py-1 bg-gray-50 border border-gray-200 rounded-lg">
+                                <span class="text-gray-500 font-mono">${item.id.slice(0,6)}…</span>
+                                <span class="text-gray-800">${item.name}</span>
+                            </span>`).join('')}
+                        ${count > 5 ? `<span class="text-xs text-gray-400 self-center">+${count - 5} altri</span>` : ''}
+                    </div>
+                </div>` : ''}
+        </div>`;
+}
+
+// ============================================================
+// SCHEMA PAGE
+// ============================================================
+function buildSchemaPage() {
+    if (!state.currentTable || !state.currentTableDef) {
+        return `<p class="text-gray-400 text-center py-8">Nessuna datatable selezionata</p>`;
+    }
+
+    const cols      = getTableColumns();
+    const schema    = state.schemas[state.currentTable.id] || {};
+    const tableId   = state.currentTable.id;
+
+    return `
+        <div class="space-y-4">
+            <!-- header -->
+            <div class="flex items-center justify-between">
+                <div>
+                    <h2 class="text-lg font-bold text-gray-900">${state.currentTable.name}</h2>
+                    <p class="text-xs text-gray-400 mt-0.5">Definisci le regole di validazione per ogni colonna</p>
+                </div>
+                <button data-action="save-schema"
+                    class="px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 transition">
+                    💾 Salva Schema
+                </button>
+            </div>
+
+            <!-- colonne -->
+            <div class="space-y-3">
+                ${cols.map(col => buildSchemaColCard(col, schema[col.name] || {}, tableId)).join('')}
+            </div>
+        </div>`;
+}
+
+function buildSchemaColCard(col, colSchema, tableId) {
+    const type      = colSchema.type  || col.type || 'string';
+    const rules     = colSchema.rules || {};
+    const isExpanded = state.schemaEditCol === col.name;
+
+    const typeBadge = {
+        string  : 'bg-blue-50 text-blue-700 border-blue-200',
+        number  : 'bg-purple-50 text-purple-700 border-purple-200',
+        integer : 'bg-purple-50 text-purple-700 border-purple-200',
+        boolean : 'bg-green-50 text-green-700 border-green-200'
+    }[col.type] || 'bg-gray-50 text-gray-700 border-gray-200';
+
+    // Descrizione regola attiva
+    const ruleDesc = rules.enumApi    ? '🔗 API: ' + (state.caches[rules.enumApi]?.label || rules.enumApi)
+                   : rules.enumStatic ? '📋 Enum: ' + rules.enumStatic.slice(0,3).join(', ') + (rules.enumStatic.length > 3 ? '…' : '')
+                   : rules.regexp     ? '🔤 Regexp: ' + rules.regexp
+                   : rules.isDatetime ? '📅 Datetime'
+                   : rules.isDate     ? '📅 Data'
+                   : rules.minLen != null || rules.maxLen != null ? `📏 Lunghezza: ${rules.minLen ?? 0}–${rules.maxLen ?? '∞'}`
+                   : rules.min != null || rules.max != null ? `🔢 Range: ${rules.min ?? '∞'}–${rules.max ?? '∞'}`
+                   : null;
+
+    return `
+        <div class="border border-gray-200 rounded-xl overflow-hidden">
+            <div class="flex items-center justify-between px-4 py-3 bg-gray-50
+                        cursor-pointer hover:bg-gray-100 transition"
+                 data-action="toggle-schema-col" data-value="${col.name}">
+                <div class="flex items-center gap-3 min-w-0">
+                    ${col.key ? `<span title="Chiave primaria">🔑</span>` : `<span class="text-gray-300">○</span>`}
+                
+                <div class="min-w-0">
+                    <div class="font-semibold text-sm text-gray-800">
+                        ${col.title}
+                    </div>
+                    ${col.title !== col.name
+                        ? `<div class="font-mono text-xs text-gray-400">${col.name}</div>`
+                        : ''}
+                </div>
+
+                    <span class="text-xs px-2 py-0.5 border rounded-full flex-shrink-0 ${typeBadge}">
+                        ${col.type}
+                    </span>
+                    ${rules.required
+                        ? `<span class="text-xs text-red-400 flex-shrink-0">* obbl.</span>`
+                        : ''}
+                    ${ruleDesc
+                        ? `<span class="text-xs px-2 py-0.5 bg-orange-50 text-orange-600
+                                       border border-orange-200 rounded-full flex-shrink-0 hidden sm:inline">
+                               ${ruleDesc}
+                           </span>`
+                        : ''}
+                </div>
+                <span class="text-gray-400 text-sm ml-2 flex-shrink-0">
+                    ${isExpanded ? '▲' : '▼'}
+                </span>
+            </div>
+            ${isExpanded ? buildSchemaColBody(col, colSchema, rules) : ''}
+        </div>`;
+}
+
+
+function buildSchemaColBody(col, colSchema, rules) {
+    const type  = col.type;
+    const isKey = col.key;
+    // Rilegge SEMPRE dallo state — ignora il parametro rules passato
+    const tableId = state.currentTable?.id;
+    const _fresh  = tableId && state.schemas[tableId]?.[col.name]
+                    ? state.schemas[tableId][col.name]
+                    : colSchema || {};
+    rules = _fresh.rules || {};
+    // Boolean
+    if (type === 'boolean') {
+        return `
+            <div class="px-4 py-3 bg-white border-t border-gray-100">
+                <p class="text-xs text-gray-500 italic">
+                    Campo booleano — validazione predefinita (true/false).
+                </p>
+            </div>`;
+    }
+
+    if (type === 'string' || isKey) {
+        const activeType = rules.enumApi         ? 'enumApi'
+                         : rules.enumStatic      ? 'enumStatic'
+                         : rules.regexp          ? 'regexp'
+                         : rules.isDatetime      ? 'datetime'
+                         : rules.isDate          ? 'date'
+                         : rules._activeType     ? rules._activeType 
+                         : (rules.minLen != null
+                            || rules.maxLen != null) ? 'length'
+                         : 'none';
+
+        return `
+            <div class="px-4 py-4 bg-white border-t border-gray-100 space-y-4">
+
+                ${isKey ? `
+                <div class="flex items-center gap-2 text-sm text-yellow-700 bg-yellow-50
+                            border border-yellow-200 rounded-lg px-3 py-2">
+                    🔑 Chiave primaria — sempre obbligatoria.
+                </div>` : `
+                <label class="flex items-center gap-2 cursor-pointer select-none">
+                    <input type="checkbox"
+                        ${rules.required ? 'checked' : ''}
+                        onchange="updateSchemaRule('${col.name}', 'required', this.checked || null)">
+                    <span class="text-sm font-medium text-gray-700">Obbligatorio</span>
+                </label>`}
+
+                <div class="border-t border-gray-100 pt-3">
+                    <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">
+                        Tipo di validazione (esclusivo)
+                    </p>
+                    <div class="space-y-3">
+
+                        <!-- Nessuna -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="none"
+                                ${activeType === 'none' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}')">
+                            <span class="text-sm text-gray-700">Nessuna regola aggiuntiva</span>
+                        </label>
+
+                        <!-- Lunghezza -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="length"
+                                ${activeType === 'length' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}', 'length')">
+                            <span class="text-sm text-gray-700">Lunghezza (min/max caratteri)</span>
+                        </label>
+                        ${activeType === 'length' ? `
+                        <div class="ml-6 grid grid-cols-2 gap-3">
+                            <div>
+                                <label class="text-xs font-medium text-gray-500 block mb-1">Minimo caratteri</label>
+                                <input type="number" min="0"
+                                    class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm
+                                           focus:ring-2 focus:ring-blue-500"
+                                    placeholder="es: 2"
+                                    value="${rules.minLen ?? ''}"
+                                    onchange="updateSchemaRule('${col.name}', 'minLen',
+                                        this.value !== '' ? parseInt(this.value) : null)">
+                            </div>
+                            <div>
+                                <label class="text-xs font-medium text-gray-500 block mb-1">Massimo caratteri</label>
+                                <input type="number" min="1"
+                                    class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm
+                                           focus:ring-2 focus:ring-blue-500"
+                                    placeholder="es: 50"
+                                    value="${rules.maxLen ?? ''}"
+                                    onchange="updateSchemaRule('${col.name}', 'maxLen',
+                                        this.value !== '' ? parseInt(this.value) : null)">
+                            </div>
+                        </div>` : ''}
+
+                        <!-- Regexp -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="regexp"
+                                ${activeType === 'regexp' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}', 'regexp')">
+                            <span class="text-sm text-gray-700">Espressione regolare (regexp)</span>
+                        </label>
+                        ${activeType === 'regexp' ? `
+                        <div class="ml-6">
+                            <input type="text"
+                                class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm font-mono
+                                       focus:ring-2 focus:ring-blue-500"
+                                placeholder="es: ^[A-Z0-9_]+$"
+                                value="${rules.regexp || ''}"
+                                onchange="updateSchemaRule('${col.name}', 'regexp', this.value || null)">
+                            <p class="text-xs text-gray-400 mt-1">Sintassi JavaScript RegExp</p>
+                        </div>` : ''}
+
+                        <!-- Lista statica -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="enumStatic"
+                                ${activeType === 'enumStatic' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}', 'enumStatic')">
+                            <span class="text-sm text-gray-700">Lista valori fissi (enum)</span>
+                        </label>
+                        ${activeType === 'enumStatic' ? `
+                        <div class="ml-6">
+                            <input type="text"
+                                class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm
+                                       focus:ring-2 focus:ring-blue-500"
+                                placeholder="es: attivo|inattivo|sospeso"
+                                value="${rules.enumStatic ? rules.enumStatic.join('|') : ''}"
+                                onchange="updateSchemaRule('${col.name}', 'enumStatic',
+                                    this.value
+                                        ? this.value.split('|').map(s=>s.trim()).filter(Boolean)
+                                        : null)">
+                            <p class="text-xs text-gray-400 mt-1">Separare i valori con <code>|</code></p>
+
+                        </div>` : ''}
+
+                        <!-- Lista da API -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="enumApi"
+                                ${activeType === 'enumApi' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}', 'enumApi')">
+                            <span class="text-sm text-gray-700">Lista da API (salva GUID, mostra nome)</span>
+                        </label>
+                        ${activeType === 'enumApi' ? `
+                        <div class="ml-6">
+                            <select class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm
+                                          focus:ring-2 focus:ring-blue-500"
+                                    onchange="updateSchemaRule('${col.name}', 'enumApi',
+                                        this.value || null)">
+                                <option value="">— Seleziona API —</option>
+                                ${state.cacheConfigs.map(cfg => `
+                                    <option value="${cfg.endpoint}"
+                                        ${rules.enumApi === cfg.endpoint ? 'selected' : ''}>
+                                        ${cfg.label}
+                                    </option>`).join('')}
+                            </select>
+                            ${rules.enumApi && state.caches[rules.enumApi]
+                                ? `<p class="text-xs text-green-600 mt-1">
+                                       ✅ ${state.caches[rules.enumApi].items.length} elementi in cache
+                                   </p>`
+                                : rules.enumApi
+                                    ? `<p class="text-xs text-yellow-600 mt-1">⚠️ Cache non caricata</p>`
+                                    : ''}
+                        </div>` : ''}
+
+                        <!-- Data -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="date"
+                                ${activeType === 'date' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}', 'date')">
+                            <span class="text-sm text-gray-700">
+                                Data <span class="text-xs text-gray-400">(YYYY-MM-DD)</span>
+                            </span>
+                        </label>
+
+                        <!-- Datetime -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="datetime"
+                                ${activeType === 'datetime' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}', 'datetime')">
+                            <span class="text-sm text-gray-700">
+                                Datetime ISO-8601
+                                <span class="text-xs text-gray-400">
+                                    (YYYY-MM-DDTHH:mm:ss.sssZ)
+                                </span>
+                            </span>
+                        </label>
+
+                    </div>
+                </div>
+
+                <!-- Preview -->
+                <div class="pt-2 border-t border-gray-100">
+                    <p class="text-xs font-medium text-gray-400 mb-1">Regole attive:</p>
+                    <pre class="text-xs bg-gray-50 border border-gray-100 rounded-lg px-3 py-2
+                                text-gray-600 overflow-x-auto">${
+                        JSON.stringify({ type: 'string', rules }, null, 2)
+                    }</pre>
+                </div>
+            </div>`;
+    }
+
+   // NUMBER / INTEGER
+    if (type === 'number' || type === 'integer') {
+        // Rilegge SEMPRE dallo state
+        const tableId = state.currentTable?.id;
+        const _fresh  = tableId && state.schemas[tableId]?.[col.name]
+                        ? state.schemas[tableId][col.name]
+                        : colSchema || {};
+        rules = _fresh.rules || {};
+
+        const activeNumType = rules.enumStatic      ? 'enumStatic'
+                            : rules.regexp          ? 'regexp'
+                            : (rules.min != null
+                               || rules.max != null) ? 'minmax'
+                            : rules._activeType     ? rules._activeType
+                            : 'none';
+
+        return `
+            <div class="px-4 py-4 bg-white border-t border-gray-100 space-y-4">
+
+                <label class="flex items-center gap-2 cursor-pointer select-none">
+                    <input type="checkbox"
+                        ${rules.required ? 'checked' : ''}
+                        onchange="updateSchemaRule('${col.name}', 'required', this.checked || null)">
+                    <span class="text-sm font-medium text-gray-700">Obbligatorio</span>
+                </label>
+
+                <div class="border-t border-gray-100 pt-3">
+                    <p class="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">
+                        Tipo di validazione (esclusivo)
+                    </p>
+                    <div class="space-y-3">
+
+                        <!-- Nessuna -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="none"
+                                ${activeNumType === 'none' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}')">
+                            <span class="text-sm text-gray-700">Nessuna regola aggiuntiva</span>
+                        </label>
+
+                        <!-- Min/Max -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="minmax"
+                                ${activeNumType === 'minmax' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}', 'minmax')">
+                            <span class="text-sm text-gray-700">Intervallo (min/max)</span>
+                        </label>
+                        ${activeNumType === 'minmax' ? `
+                        <div class="ml-6 grid grid-cols-2 gap-3">
+                            <div>
+                                <label class="text-xs font-medium text-gray-500 block mb-1">Minimo</label>
+                                <input type="number"
+                                    class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm
+                                           focus:ring-2 focus:ring-blue-500"
+                                    placeholder="es: 0"
+                                    value="${rules.min ?? ''}"
+                                    onchange="updateSchemaRule('${col.name}', 'min',
+                                        this.value !== '' ? Number(this.value) : null)">
+                            </div>
+                            <div>
+                                <label class="text-xs font-medium text-gray-500 block mb-1">Massimo</label>
+                                <input type="number"
+                                    class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm
+                                           focus:ring-2 focus:ring-blue-500"
+                                    placeholder="es: 9999"
+                                    value="${rules.max ?? ''}"
+                                    onchange="updateSchemaRule('${col.name}', 'max',
+                                        this.value !== '' ? Number(this.value) : null)">
+                            </div>
+                        </div>` : ''}
+
+                        <!-- Regexp numero -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="regexp"
+                                ${activeNumType === 'regexp' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}', 'regexp')">
+                            <span class="text-sm text-gray-700">Espressione regolare</span>
+                        </label>
+                        ${activeNumType === 'regexp' ? `
+                        <div class="ml-6">
+                            <input type="text"
+                                class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm font-mono
+                                       focus:ring-2 focus:ring-blue-500"
+                                placeholder="es: ^[0-9]{4}$"
+                                value="${rules.regexp || ''}"
+                                onchange="updateSchemaRule('${col.name}', 'regexp', this.value || null)">
+                        </div>` : ''}
+
+                        <!-- Enum statico numerico -->
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="radio" name="valtype-${col.name}" value="enumStatic"
+                                ${activeNumType === 'enumStatic' ? 'checked' : ''}
+                                onchange="clearValidationType('${col.name}', 'enumStatic')">
+                            <span class="text-sm text-gray-700">Lista valori fissi (enum numerico)</span>
+                        </label>
+                        ${activeNumType === 'enumStatic' ? `
+                        <div class="ml-6">
+                            <input type="text"
+                                class="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm
+                                       focus:ring-2 focus:ring-blue-500"
+                                placeholder="es: 100|200|300"
+                                value="${rules.enumStatic ? rules.enumStatic.join('|') : ''}"
+                                onchange="updateSchemaRule('${col.name}', 'enumStatic',
+                                    this.value
+                                        ? this.value.split('|').map(s=>s.trim()).filter(Boolean)
+                                        : null)">
+                            <p class="text-xs text-gray-400 mt-1">Separare i valori con <code>|</code></p>
+                        </div>` : ''}
+
+                    </div>
+                </div>
+
+                <!-- Preview -->
+                <div class="pt-2 border-t border-gray-100">
+                    <p class="text-xs font-medium text-gray-400 mb-1">Regole attive:</p>
+                    <pre class="text-xs bg-gray-50 border border-gray-100 rounded-lg px-3 py-2
+                                text-gray-600 overflow-x-auto">${
+                        JSON.stringify({ type, rules }, null, 2)
+                    }</pre>
+                </div>
+            </div>`;
+    }
+
+    // Fallback
+    return `<div class="px-4 py-3 text-xs text-gray-400">Tipo non gestito: ${type}</div>`;
+}
+
+
+// ============================================================
+// EDITOR PAGE
+// ============================================================
+function buildEditorPage() {
+    if (!state.currentTable) {
+        return `<p class="text-gray-400 text-center py-8">Nessuna datatable selezionata</p>`;
+    }
+
+    if (state.rowsLoading) {
+        return `
+            <div class="flex items-center justify-center py-16">
+                <div class="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div>
+                <span class="ml-3 text-gray-500">Caricamento righe...</span>
+            </div>`;
+    }
+
+    const cols   = getTableColumns();
+    const schema = state.schemas[state.currentTable.id] || {};
+
+    return `
+        <div class="space-y-4">
+
+            <!-- toolbar -->
+            <div class="flex flex-wrap items-center gap-2">
+                <div class="relative flex-1 min-w-48">
+                    <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm">🔍</span>
+                    <input id="row-search" type="text"
+                        placeholder="Cerca nelle righe..."
+                        value="${state.rowSearchTerm}"
+                        class="w-full pl-9 pr-4 py-2 border border-gray-300 rounded-lg text-sm
+                               focus:ring-2 focus:ring-blue-500">
+                </div>
+                <button data-action="reload-rows"
+                    class="px-3 py-2 text-sm border border-gray-300 text-gray-600 rounded-lg hover:bg-gray-50 transition">
+                    🔄 Ricarica
+                </button>
+                <button data-action="add-new-row"
+                    class="px-3 py-2 text-sm bg-green-600 text-white font-medium rounded-lg hover:bg-green-700 transition">
+                    ➕ Nuova riga
+                </button>
+                <label class="px-3 py-2 text-sm bg-purple-600 text-white font-medium rounded-lg
+                              hover:bg-purple-700 transition cursor-pointer">
+                    📁 Upload CSV
+                    <input type="file" accept=".csv" class="hidden" id="csv-input"
+                           onchange="handleCSVUpload(this.files[0])">
+                </label>
+                <button data-action="export-csv"
+                    class="px-3 py-2 text-sm border border-gray-300 text-gray-700 bg-white font-medium rounded-lg hover:bg-gray-50 transition">
+                    ⬇️ Esporta CSV
+                </button>
+            </div>
+
+            <!-- CSV Preview (se presente) -->
+            ${state.csvPreview ? buildCSVPreview() : ''}
+
+            <!-- Righe esistenti -->
+            ${buildRowsTable(cols, schema)}
+        </div>`;
+}
+
+// ============================================================
+// CSV PREVIEW
+// ============================================================
+function buildCSVPreview() {
+    const { fileName, valid, errors, headers } = state.csvPreview;
+    return `
+        <div class="border-2 border-purple-200 rounded-xl overflow-hidden bg-purple-50">
+            <div class="flex items-center justify-between px-5 py-3 bg-purple-100 border-b border-purple-200">
+                <div class="flex items-center gap-3">
+                    <span>📁</span>
+                    <span class="font-semibold text-purple-900 text-sm">${fileName}</span>
+                    <span class="text-xs px-2 py-0.5 bg-green-100 text-green-700 rounded-full border border-green-200">
+                        ✅ ${valid.length} valide
+                    </span>
+                    ${errors.length > 0 ? `
+                        <span class="text-xs px-2 py-0.5 bg-red-100 text-red-700 rounded-full border border-red-200">
+                            ❌ ${errors.length} errori
+                        </span>` : ''}
+                </div>
+                <div class="flex gap-2">
+                    ${valid.length > 0 ? `
+                        <button data-action="confirm-csv"
+                            class="px-3 py-1.5 bg-green-600 text-white text-xs font-medium rounded-lg hover:bg-green-700 transition">
+                            ✅ Importa ${valid.length} righe
+                        </button>` : ''}
+                    <button data-action="cancel-csv"
+                        class="px-3 py-1.5 bg-white text-gray-600 text-xs font-medium rounded-lg
+                               border border-gray-300 hover:bg-gray-50 transition">
+                        ✕ Annulla
+                    </button>
+                </div>
+            </div>
+
+            <!-- Errori CSV -->
+            ${errors.length > 0 ? `
+                <div class="px-5 py-3 border-b border-purple-200">
+                    <p class="text-xs font-semibold text-red-700 mb-2">Righe con errori (non importate):</p>
+                    <div class="space-y-1 max-h-40 overflow-y-auto">
+                        ${errors.slice(0, 20).map(e => `
+                            <div class="text-xs bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                                <span class="font-semibold text-red-700">Riga ${e.rowIndex}:</span>
+                                ${e.errors.map(err =>
+                                    `<span class="ml-2 text-red-600">[${err.col}] ${err.errors.join(', ')}</span>`
+                                ).join('')}
+                            </div>`).join('')}
+                        ${errors.length > 20
+                            ? `<p class="text-xs text-red-400 text-center">...e altri ${errors.length - 20} errori</p>`
+                            : ''}
+                    </div>
+                </div>` : ''}
+
+            <!-- Preview prime righe valide -->
+            ${valid.length > 0 ? `
+                <div class="px-5 py-3 overflow-x-auto">
+                    <p class="text-xs font-semibold text-gray-600 mb-2">
+                        Preview (prime 5 righe valide):
+                    </p>
+                    <table class="min-w-full text-xs divide-y divide-purple-100">
+                        <thead>
+                            <tr>
+                                ${headers.map(h =>
+                                    `<th class="px-3 py-1.5 text-left text-gray-500 font-semibold">${h}</th>`
+                                ).join('')}
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-purple-50">
+                            ${valid.slice(0, 5).map(row => `
+                                <tr class="bg-white">
+                                    ${headers.map(h =>
+                                        `<td class="px-3 py-1.5 text-gray-700 whitespace-nowrap">${row[h] ?? ''}</td>`
+                                    ).join('')}
+                                </tr>`).join('')}
+                        </tbody>
+                    </table>
+                </div>` : ''}
+        </div>`;
+}
+
+
+// ============================================================
+// ROWS TABLE (righe esistenti)
+// ============================================================
+function buildRowsTable(cols, schema) {
+    if (!cols.length) {
+        return `
+            <div class="text-center py-12 bg-white rounded-xl border border-gray-200">
+                <p class="text-gray-400 text-sm">
+                    Nessuna colonna trovata. Verifica la definizione della datatable.
+                </p>
+            </div>`;
+    }
+
+    // Filtra righe per ricerca
+    let rows = state.rows;
+    if (state.rowSearchTerm) {
+        const term = state.rowSearchTerm.toLowerCase();
+        rows = rows.filter(row =>
+            Object.values(row).some(v =>
+                String(v).toLowerCase().includes(term)
+            )
+        );
+    }
+
+    if (!rows.length) {
+        return `
+            <div class="text-center py-12 bg-white rounded-xl border border-gray-200">
+                <p class="text-gray-400 text-sm">
+                    ${state.rowSearchTerm ? 'Nessun risultato per la ricerca.' : 'Nessuna riga presente.'}
+                </p>
+                ${!state.rowSearchTerm ? `
+                    <button data-action="add-new-row"
+                        class="mt-3 text-sm text-blue-600 hover:underline">
+                        Aggiungi la prima riga
+                    </button>` : ''}
+            </div>`;
+    }
+
+    return `
+        <div id="rows-table-container" class="rounded-xl border border-gray-200 overflow-hidden">
+            <!-- counter -->
+            <div class="flex items-center justify-between px-4 py-2 bg-gray-50 border-b border-gray-100">
+                <span id="rows-counter" class="text-xs text-gray-500">
+                    ${rows.length} ${state.rowSearchTerm ? `risultati su ${state.rows.length}` : 'righe totali'}
+                </span>
+                ${Object.keys(state.pendingRows).length > 0 ? `
+                    <div class="flex items-center gap-2">
+                        <span class="text-xs text-orange-600 font-medium">
+                            ${Object.keys(state.pendingRows).length} righe modificate
+                        </span>
+                        <button data-action="save-pending"
+                            class="px-3 py-1 bg-blue-600 text-white text-xs font-medium rounded-lg hover:bg-blue-700 transition">
+                            💾 Salva modifiche
+                        </button>
+                        <button data-action="discard-pending"
+                            class="px-3 py-1 bg-white text-gray-500 text-xs border border-gray-300 rounded-lg hover:bg-gray-50 transition">
+                            ↩️ Annulla
+                        </button>
+                    </div>` : ''}
+            </div>
+
+            <!-- tabella -->
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-gray-200 text-sm">
+                    <thead class="bg-gray-50 sticky top-0">
+                        <tr>
+                            <th class="px-3 py-2 text-left text-xs font-semibold text-gray-400 w-8">#</th>
+                            ${cols.map(col => `
+                                <th class="px-3 py-2 text-left text-xs font-semibold text-gray-500 whitespace-nowrap">
+                                    ${col.key ? '🔑 ' : ''}${col.title}
+                                    ${col.title !== col.name
+                                        ? `<div class="font-mono font-normal text-gray-300 text-xs">${col.name}</div>`
+                                        : ''}
+                                    <span class="font-normal text-gray-300">${col.type}</span>
+                                    ${schema[col.name]?.rules?.required
+                                        ? `<span class="text-red-400 ml-0.5">*</span>` : ''}
+                                </th>`).join('')}
+                            <th class="px-3 py-2 text-right text-xs font-semibold text-gray-400">Azioni</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-100 bg-white">
+                        ${rows.map((row, idx) =>
+                            buildExistingRow(row, cols, schema, idx)
+                        ).join('')}
+                    </tbody>
+                </table>
+            </div>
+        </div>`;
+}
+
+// ============================================================
+// SINGOLA RIGA ESISTENTE
+// ============================================================
+function buildExistingRow(row, cols, schema, idx) {
+    const key        = getRowKey(row);
+    const isPending  = !!state.pendingRows[key];
+    const validation = validateRow(isPending ? { ...row, ...state.pendingRows[key] } : row);
+    const hasErrors  = Object.values(validation).some(v => !v.valid);
+
+    return `
+        <tr class="${isPending ? 'bg-orange-50' : hasErrors ? 'bg-red-50' : 'hover:bg-gray-50'} transition">
+            <td class="px-3 py-2 text-xs text-gray-300">${idx + 1}</td>
+            ${cols.map(col => {
+                const rawVal    = isPending && state.pendingRows[key]?.[col.name] !== undefined
+                    ? state.pendingRows[key][col.name]
+                    : row[col.name];
+                const colSchema = schema[col.name];
+                const vResult   = validation[col.name];
+                const hasError  = vResult && !vResult.valid;
+                return `
+                    <td class="px-3 py-2 ${hasError
+                        ? 'bg-red-50 border-l-2 border-red-400'
+                        : ''}"
+                        ${hasError
+                            ? `title="${vResult.errors.join(' | ')}"`
+                            : ''}>
+                        ${buildCellDisplay(col, rawVal, colSchema, key)}
+                        ${hasError ? `
+                            <div class="mt-1 text-xs text-red-600 font-medium bg-red-100
+                                        rounded px-1.5 py-0.5 flex items-start gap-1">
+                                <span>⚠️</span>
+                                <span>${vResult.errors.join(' — ')}</span>
+                            </div>` : ''}
+                    </td>`;
+            }).join('')}
+            <td class="px-3 py-2 text-right whitespace-nowrap">
+                <div class="flex items-center justify-end gap-1">
+                    ${isPending ? `
+                        <span class="text-xs text-orange-500 mr-1">✏️ mod</span>` : ''}
+                    <button data-action="edit-row" data-value="${key}"
+                        class="text-xs px-2 py-1 text-blue-600 hover:bg-blue-50 rounded border border-blue-200 transition">
+                        ✏️
+                    </button>
+                    <button data-action="delete-row" data-value="${key}"
+                        class="text-xs px-2 py-1 text-red-500 hover:bg-red-50 rounded border border-red-200 transition">
+                        🗑️
+                    </button>
+                </div>
+            </td>
+        </tr>`;
+}
+
+// ============================================================
+// CELL DISPLAY — mostra nome da cache se enumApi
+// ============================================================
+
+function buildCellDisplay(col, value, colSchema, rowKey) {
+
+    if (value == null || value === '') {
+        return `<span class="text-gray-300 italic text-xs">—</span>`;
+    }
+
+    // Boolean
+    if (col.type === 'boolean') {
+        return `<span class="text-xs px-2 py-0.5 rounded-full ${value === true || value === 'true'
+            ? 'bg-green-50 text-green-700 border border-green-200'
+            : 'bg-gray-100 text-gray-500 border border-gray-200'}">
+            ${value === true || value === 'true' ? '✅ true' : '❌ false'}
+        </span>`;
+    }
+
+    // Enum da API: mostra nome leggibile, GUID in tooltip
+    if (colSchema?.rules?.enumApi) {
+        const displayName = cacheNameForId(colSchema.rules.enumApi, value);
+        const isResolved  = displayName !== value;
+        return `
+            <span class="text-sm ${isResolved ? 'text-gray-800' : 'text-yellow-700 font-mono'}"
+                  title="GUID: ${value}">
+                ${isResolved
+                    ? `<span class="text-gray-400 text-xs mr-1">🔗</span>${displayName}`
+                    : `⚠️ ${value.slice(0,12)}…`}
+            </span>`;
+    }
+
+    // Data
+    if (colSchema?.rules?.isDate) {
+        try {
+            const d = new Date(value);
+            return `<span class="text-sm text-gray-700" title="${value}">
+                📅 ${d.toLocaleDateString('it-IT')}
+            </span>`;
+        } catch { /* fall through */ }
+    }
+
+    // Default: testo semplice, troncato se lungo
+    const str = String(value);
+    return str.length > 60
+        ? `<span class="text-sm text-gray-700" title="${str}">${str.slice(0, 60)}…</span>`
+        : `<span class="text-sm text-gray-700">${str}</span>`;
+}
+
+// ============================================================
+// BUILDCELLINPUT — aggiornato con datetime e minLen
+// ============================================================
+function buildCellInput(col, value, colSchema, rowRef, colName) {
+    const rules  = colSchema?.rules || {};
+    const base   = `data-rowref="${rowRef}" data-col="${colName}"`;
+    const isNew  = rowRef.startsWith('new-');
+
+    // KEY
+    if (col.key) {
+        const isNewRow = isNew || rowRef === 'modal-new'; // ← aggiungi check
+        if (!isNewRow) {
+            return `
+                <input type="text" value="${String(value ?? '').replace(/"/g, '&quot;')}"
+                    class="w-full px-2 py-1 border border-gray-200 rounded text-sm
+                           bg-gray-100 text-gray-500 cursor-not-allowed font-mono"
+                    readonly disabled>
+                <p class="text-xs text-gray-400 mt-0.5">🔑 Non modificabile</p>`;
+        }
+
+    }
+    // Base con eventuale stile key per nuove righe
+        const keyClass = (col.key && (isNew || rowRef === 'modal-new'))
+        ? 'border-2 border-yellow-400 bg-yellow-50'
+        : 'border border-gray-300';
+
+    // Boolean
+    if (col.type === 'boolean') {
+        return `
+            <select ${base} onchange="onCellChange(this)"
+                class="w-full px-2 py-1 ${keyClass} rounded text-sm
+                       focus:ring-2 focus:ring-blue-500">
+                <option value="true"  ${value === true  || value === 'true'  ? 'selected' : ''}>✅ true</option>
+                <option value="false" ${value === false || value === 'false' ? 'selected' : ''}>❌ false</option>
+            </select>`;
+    }
+
+    // Enum statico
+    if (rules.enumStatic?.length) {
+        return `
+            <select ${base} onchange="onCellChange(this)"
+                class="w-full px-2 py-1 ${keyClass} rounded text-sm
+                       focus:ring-2 focus:ring-blue-500">
+                <option value="">— seleziona —</option>
+                ${rules.enumStatic.map(opt =>
+                    `<option value="${opt}" ${String(value) === String(opt) ? 'selected' : ''}>${opt}</option>`
+                ).join('')}
+            </select>`;
+    }
+
+    // Enum da API — searchable
+    if (rules.enumApi) {
+        const opts     = getCacheOptions(rules.enumApi);
+        const current  = opts.find(o => o.id === value);
+        const inputId  = 'search-' + rowRef + '-' + colName;
+        const listId   = 'list-'   + rowRef + '-' + colName;
+
+        return `
+            <div class="relative enum-api-wrapper">
+                <input type="text"
+                    id="${inputId}"
+                    placeholder="🔍 Cerca..."
+                    value="${current ? current.name : value ? '⚠️ ' + value.slice(0,12) + '…' : ''}"
+                    autocomplete="off"
+                    class="w-full px-2 py-1 ${keyClass} rounded text-sm
+                           focus:ring-2 focus:ring-blue-500"
+                    oninput="filterEnumList('${listId}', '${rules.enumApi}', this.value)"
+                    onfocus="showEnumList('${listId}')"
+                    onblur="hideEnumListDelayed('${listId}')">
+                <input type="hidden" ${base} value="${value || ''}">
+                <div id="${listId}"
+                    class="hidden absolute z-50 w-full mt-1 bg-white border border-gray-200
+                           rounded-lg shadow-lg max-h-48 overflow-y-auto text-sm">
+                    ${opts.slice(0, 50).map(opt => `
+                        <div class="px-3 py-2 hover:bg-blue-50 cursor-pointer
+                                    flex items-center justify-between"
+                             data-id="${opt.id}"
+                             data-name="${opt.name}"
+                             data-inputid="${inputId}"
+                             data-rowref="${rowRef}"
+                             data-col="${colName}"
+                             onmousedown="selectEnumOption(this)">
+                            <span class="text-gray-800">${opt.name}</span>
+                            <span class="text-gray-300 font-mono text-xs ml-2">${opt.id.slice(0,8)}…</span>
+                        </div>`).join('')}
+                </div>
+                ${value
+                    ? `<div class="text-xs mt-0.5 ${current ? 'text-gray-400' : 'text-yellow-600'}">
+                           ${current
+                               ? 'GUID: ' + value.slice(0,8) + '…'
+                               : '⚠️ GUID non in cache: ' + value.slice(0,8) + '…'}
+                       </div>`
+                    : ''}
+            </div>`;
+    }
+
+    // Data YYYY-MM-DD
+    if (rules.isDate) {
+       // const dateVal = value ? String(value).slice(0, 10) : '';
+        const safeDateVal = (value == null) ? '' : String(value).slice(0, 10);
+
+        return `
+            <input type="date" ${base} value="${safeDateVal}"
+                onchange="onCellChange(this)"
+                class="w-full px-2 py-1 ${keyClass} rounded text-sm
+                       focus:ring-2 focus:ring-blue-500">`;
+    }
+
+    // Datetime ISO-8601 YYYY-MM-DDTHH:mm:ss.sssZ
+    if (rules.isDatetime) {
+        const safeDtVal = toLocalDatetimeInputValue(value);
+
+        return `
+            <div>
+                <input type="datetime-local"
+                    ${base}
+                    value="${safeDtVal}"
+                    data-rowref="${rowRef}"
+                    data-col="${colName}"
+                    onchange="onDatetimeChange(this)"
+                    class="w-full px-2 py-1 ${keyClass} rounded text-sm
+                           focus:ring-2 focus:ring-blue-500">
+                <div class="datetime-label text-xs text-gray-400 mt-0.5 font-mono">
+                    ${value ? value : ''}
+                </div>
+            </div>`;
+    }
+
+
+    // Number / Integer
+    if (col.type === 'number' || col.type === 'integer') {
+    const safeNum = (value == null || value === undefined) ? '' : value;
+
+        return `
+            <input type="number" ${base} value="${safeNum}"
+                ${rules.min != null ? `min="${rules.min}"` : ''}
+                ${rules.max != null ? `max="${rules.max}"` : ''}
+                onchange="onCellChange(this)"
+                class="w-full px-2 py-1 ${keyClass} rounded text-sm
+                       focus:ring-2 focus:ring-blue-500">`;
+    }
+
+    // String default
+
+    const safeVal = (value == null || value === undefined) ? '' : String(value);
+    return `
+        <input type="text" ${base}
+            value="${safeVal.replace(/"/g, '&quot;')}"
+            ${rules.minLen ? `minlength="${rules.minLen}"` : ''}
+            ${rules.maxLen ? `maxlength="${rules.maxLen}"` : ''}
+            oninput="onCellChange(this)"
+            class="w-full px-2 py-1 ${keyClass} border border-gray-300 rounded text-sm
+                   focus:ring-2 focus:ring-blue-500">`;
+
+}   
+
+
+// ============================================================
+// DATETIME HANDLER
+// Converte bidirezionalmente tra locale (datetime-local) e ISO-8601 UTC
+// ============================================================
+function toLocalDatetimeInputValue(isoStr) {
+    if (!isoStr) return '';
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return String(isoStr).slice(0, 16);
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function localDatetimeToIso(raw) {
+    if (!raw) return '';
+    const d = new Date(raw);
+    return isNaN(d.getTime()) ? raw + ':00.000Z' : d.toISOString();
+}
+
+function onDatetimeChange(el) {
+    const raw = el.value; // formato locale: "2026-03-10T14:30"
+    const isoVal = localDatetimeToIso(raw);
+
+    if (el.dataset.rowref?.startsWith('modal-')) {
+        el.dataset.isovalue = isoVal;
+    }
+
+    const wrapper = el.closest('div');
+    const label   = wrapper?.querySelector('.datetime-label');
+    if (label) label.textContent = isoVal;
+}
+
+
+// ============================================================
+// NEW ROW MODAL
+// ============================================================
+function openNewRowModal(row) {
+    const cols   = getTableColumns();
+    const schema = state.schemas[state.currentTable?.id] || {};
+
+    showModal(`
+        <div class="space-y-4">
+            <!-- header -->
+            <div class="flex items-center justify-between border-b border-gray-100 pb-4">
+                <div>
+                    <h3 class="text-lg font-bold text-gray-900">➕ Nuova riga</h3>
+                    <p class="text-xs text-gray-400 mt-0.5">${state.currentTable.name}</p>
+                </div>
+                <button onclick="closeModal()"
+                    class="text-gray-400 hover:text-gray-600 text-xl leading-none">&times;</button>
+            </div>
+
+            <!-- campi -->
+            <div class="space-y-3">
+                ${cols.map(col => {
+                    const colSchema = schema[col.name];
+                    const value     = row[col.name] ?? '';
+                    const vResult   = validateValue(value, colSchema);
+                    return `
+                        <div>
+                            <label class="flex items-center gap-1.5 text-xs font-semibold
+                                          text-gray-600 mb-1">
+                                ${col.key ? '🔑' : ''}
+                                <span>${col.title}</span>
+                                ${col.title !== col.name
+                                    ? `<span class="font-mono font-normal text-gray-400">
+                                           ${col.name}
+                                       </span>`
+                                    : ''}
+                                <span class="font-normal text-gray-400">${col.type}</span>
+                                ${colSchema?.rules?.required || col.key
+                                    ? `<span class="text-red-400">*</span>` : ''}
+                            </label>
+                            ${buildCellInput(col, value, colSchema, 'modal-new', col.name)}
+                            <div class="modal-field-feedback text-xs mt-0.5"
+                                 id="feedback-new-${safeId(col.name)}">
+                                ${value !== '' && value != null
+                                    ? (!vResult.valid
+                                        ? `<span class="text-red-500">⚠️ ${vResult.errors[0]}</span>`
+                                        : `<span class="text-green-500">✅</span>`)
+                                    : ''}
+                            </div>
+                        </div>`;
+                }).join('')}
+            </div>
+
+            <!-- footer -->
+            <div class="flex justify-end gap-2 pt-4 border-t border-gray-100">
+                <button onclick="closeModal()"
+                    class="px-4 py-2 text-sm text-gray-600 border border-gray-300
+                           rounded-lg hover:bg-gray-50 transition">
+                    Annulla
+                </button>
+                <button onclick="saveNewRowModal()"
+                    class="px-4 py-2 text-sm bg-green-600 text-white font-medium
+                           rounded-lg hover:bg-green-700 transition">
+                    ➕ Aggiungi
+                </button>
+            </div>
+        </div>`);
+
+    // Attacca validazione live a tutti i campi del modal
+    setTimeout(() => attachModalLiveValidation('modal-new'), 50);
+}
+async function saveNewRowModal() {
+    const cols    = getTableColumns();
+    const schema  = state.schemas[state.currentTable?.id] || {};
+    const inputs  = document.querySelectorAll('[data-rowref="modal-new"]');
+    const row     = {};
+
+    // Raccogli valori
+    inputs.forEach(inp => {
+        if (inp.type === 'hidden') {
+            // Enum API: prendi il GUID dal campo hidden
+            if (inp.value) row[inp.dataset.col] = inp.value;
+        } else if (inp.type === 'datetime-local') {
+            row[inp.dataset.col] = inp.dataset.isovalue || localDatetimeToIso(inp.value);
+        } else if (inp.type === 'checkbox') {
+            row[inp.dataset.col] = inp.checked;
+        } else if (!inp.disabled && !inp.readOnly) {
+            row[inp.dataset.col] = inp.value;
+        }
+    });
+
+    // Per enum API: se hidden è vuoto ma search ha testo, cerca GUID
+    cols.forEach(col => {
+        const rules = schema[col.name]?.rules || {};
+        if (rules.enumApi && !row[col.name]) {
+            const searchEl = document.getElementById('search-modal-new-' + col.name);
+            if (searchEl?.value) {
+                const cache = state.caches[rules.enumApi];
+                const found = cache?.items?.find(i =>
+                    i.name.toLowerCase() === searchEl.value.toLowerCase()
+                );
+                if (found) row[col.name] = found.id;
+            }
+        }
+    });
+
+    // Coerce tipi
+    const coerced = coerceRowTypes(row);
+
+    // Valida
+    const vAll   = validateRow(coerced);
+    const errors = Object.entries(vAll).filter(([, v]) => !v.valid);
+
+    if (errors.length > 0) {
+        // Mostra errori nei feedback del modal senza chiuderlo
+        errors.forEach(([colName, v]) => {
+            const el = document.getElementById('feedback-new-' + colName);
+            if (el) el.innerHTML =
+                `<span class="text-red-500">⚠️ ${v.errors[0]}</span>`;
+        });
+        showToast('warn', errors.length + ' campo/i non valido/i');
+        return; // NON chiude il modal
+    }
+
+    // Salva direttamente
+    const tableId = state.currentTable.id;
+    try {
+        await saveRow(tableId, coerced, true);
+        showToast('success', '✅ Riga inserita');
+        closeModal();
+        await loadRows(tableId);
+        render();
+    } catch(e) {
+        showToast('error', 'Errore salvataggio: ' + e.message);
+        // NON chiude il modal
+    }
+}
+
+function attachModalLiveValidation(rowRef) {
+    const schema = state.schemas[state.currentTable?.id] || {};
+    const cols   = getTableColumns();
+
+    cols.forEach(col => {
+        const colName   = col.name;
+        const colSchema = schema[colName];
+        const rules     = colSchema?.rules || {};
+
+        const getFeedbackEl = () => document.getElementById(
+            'feedback-' + safeId(rowRef.replace('modal-', '')) + '-' + safeId(colName)
+        );
+
+        const showFeedback = (valid, msg) => {
+            const el = getFeedbackEl();
+            if (!el) return;
+            if (valid === null) { el.innerHTML = ''; return; }
+            el.innerHTML = valid
+                ? `<span class="text-green-500">✅</span>`
+                : `<span class="text-red-500">⚠️ ${msg}</span>`;
+        };
+
+        const setBorder = (inp, valid) => {
+            if (valid === null) inp.style.borderColor = '';
+            else inp.style.borderColor = valid ? '#22c55e' : '#ef4444';
+        };
+
+        // Enum API — campo search + hidden
+        if (rules.enumApi) {
+            const inputId   = 'search-' + rowRef + '-' + colName;
+            const searchEl  = document.getElementById(inputId);
+            const hiddenEl  = document.querySelector(
+                `input[type="hidden"][data-rowref="${rowRef}"][data-col="${colName}"]`
+            );
+            if (!searchEl) return;
+
+            searchEl.addEventListener('blur', () => {
+                const val = searchEl.value.trim();
+                if (!val) {
+                    if (rules.required || col.key) {
+                        setBorder(searchEl, false);
+                        showFeedback(false, 'Campo obbligatorio');
+                    } else {
+                        setBorder(searchEl, null);
+                        showFeedback(null);
+                    }
+                    return;
+                }
+                const cache = state.caches[rules.enumApi];
+                const found = cache?.items?.find(i =>
+                    i.name.toLowerCase() === val.toLowerCase()
+                );
+                if (found) {
+                    if (hiddenEl) { hiddenEl.value = found.id; onCellChange(hiddenEl); }
+                    setBorder(searchEl, true);
+                    showFeedback(true);
+                } else {
+                    if (hiddenEl) hiddenEl.value = '';
+                    setBorder(searchEl, false);
+                    showFeedback(false, 'Valore non trovato in lista');
+                }
+            });
+            return;
+        }
+
+        // Tutti gli altri campi (text, number, date, select, etc.)
+        const inp = document.querySelector(
+            `[data-rowref="${rowRef}"][data-col="${colName}"]:not([type="hidden"])`
+        );
+        if (!inp || inp.disabled || inp.readOnly) return;
+
+        const handler = () => {
+            const value = inp.type === 'checkbox' ? inp.checked : inp.value;
+            if (value === '' || value == null) {
+                setBorder(inp, null);
+                showFeedback(null);
+                return;
+            }
+            const result = validateValue(value, colSchema);
+            setBorder(inp, result.valid);
+            showFeedback(result.valid, result.errors[0]);
+        };
+
+        inp.addEventListener('input',  handler);
+        inp.addEventListener('change', handler);
+    });
+}
+
+function openEditModal(rowKey) {
+    const row     = state.rows.find(r => getRowKey(r) === rowKey);
+    if (!row) return;
+    const cols    = getTableColumns();
+    const schema  = state.schemas[state.currentTable.id] || {};
+    const pending = state.pendingRows[rowKey] || {};
+    const current = Object.assign({}, row, pending);
+
+
+
+    showModal(`
+        <div class="space-y-4">
+            <div class="flex items-center justify-between border-b border-gray-100 pb-4">
+                <div>
+                    <h3 class="text-lg font-bold text-gray-900">✏️ Modifica riga</h3>
+                    <p class="text-xs text-gray-400 font-mono mt-0.5">key: ${rowKey}</p>
+                </div>
+                <button onclick="closeModal()"
+                    class="text-gray-400 hover:text-gray-600 text-xl leading-none">&times;</button>
+            </div>
+
+            <div class="space-y-3">
+                ${cols.map(col => {
+                    const colSchema = schema[col.name];
+                    const value     = current[col.name] ?? '';
+                    const vResult   = validateValue(value, colSchema);
+                    return `
+                        <div>
+                            <label class="flex items-center gap-1.5 text-xs font-semibold
+                                          text-gray-600 mb-1">
+                                ${col.key ? '🔑' : ''}
+                                <span>${col.title}</span>
+                                ${col.title !== col.name
+                                    ? `<span class="font-mono font-normal text-gray-400">
+                                           ${col.name}
+                                       </span>`
+                                    : ''}
+                                <span class="font-normal text-gray-400">${col.type}</span>
+                                ${colSchema?.rules?.required || col.key
+                                    ? `<span class="text-red-400">*</span>` : ''}
+                            </label>
+                            ${buildCellInput(col, value, colSchema, 'modal-' + rowKey, col.name)}
+                            <div class="modal-field-feedback text-xs mt-0.5"
+                                 id="feedback-${safeId(rowKey)}-${safeId(col.name)}">
+                                ${value !== '' && value != null
+                                    ? (!vResult.valid
+                                        ? `<span class="text-red-500">⚠️ ${vResult.errors[0]}</span>`
+                                        : `<span class="text-green-500">✅</span>`)
+                                    : ''}
+                            </div>
+                        </div>`;
+                }).join('')}
+            </div>
+
+            <div class="flex justify-end gap-2 pt-4 border-t border-gray-100">
+                <button onclick="closeModal()"
+                    class="px-4 py-2 text-sm text-gray-600 border border-gray-300
+                           rounded-lg hover:bg-gray-50 transition">
+                    Annulla
+                </button>
+                <button onclick="saveModalRow('${rowKey}')"
+                    class="px-4 py-2 text-sm bg-blue-600 text-white font-medium
+                           rounded-lg hover:bg-blue-700 transition">
+                    💾 Salva
+                </button>
+            </div>
+        </div>`);
+
+    setTimeout(() => attachModalLiveValidation('modal-' + rowKey), 50);
+}
+
+
+function saveModalRow(rowKey) {
+    const inputs  = document.querySelectorAll('[data-rowref="modal-' + rowKey + '"]');
+    const updated = Object.assign({}, state.pendingRows[rowKey] || {});
+
+    inputs.forEach(inp => {
+        if (inp.disabled || inp.readOnly) return;
+        const col = inp.dataset.col;
+        if (inp.type === 'datetime-local') {
+            updated[col] = inp.dataset.isovalue || localDatetimeToIso(inp.value);
+        } else if (inp.type === 'checkbox') {
+            updated[col] = inp.checked;
+        } else {
+            updated[col] = inp.value;
+        }
+    });
+
+    const row    = state.rows.find(r => getRowKey(r) === rowKey);
+    if (!row) { closeModal(); return; }
+    const merged = Object.assign({}, row, updated);
+    const vAll   = validateRow(merged);
+    const errors = Object.entries(vAll).filter(([, v]) => !v.valid);
+    if (errors.length > 0) {
+        showToast('warn', errors.length + ' campo/i non valido/i: '
+            + errors.map(([c]) => c).join(', '));
+    }
+    if (Object.keys(updated).length > 0) {
+        state.pendingRows[rowKey] = updated;
+    }
+    closeModal();
+    render();
+    showToast('info', 'Modifiche in pending — premi Salva modifiche');
+}
+
+
+
+// ============================================================
+// SCHEMA UPDATE HELPER (chiamato da onchange inline)
+// ============================================================
+function updateSchemaRule(colName, ruleName, value) {
+    const tableId = state.currentTable?.id;
+    if (!tableId) return;
+    if (!state.schemas[tableId]) state.schemas[tableId] = {};
+
+    const colDef = getTableColumns().find(c => c.name === colName);
+    const col    = state.schemas[tableId][colName] 
+                   || { type: colDef?.type || 'string', rules: {} };
+    if (!col.rules) col.rules = {};
+
+    // Key: required non può mai essere rimosso
+    if (colDef?.key && ruleName === 'required') return;
+
+    if (value === null || value === false || value === '') {
+        delete col.rules[ruleName];
+    } else {
+        if (ruleName === 'regexp' && typeof value === 'string') {
+            try {
+                new RegExp(value);
+                col.rules[ruleName] = value;
+            } catch(e) {
+                showToast('error', 'Regexp non valida: ' + e.message);
+                return;
+            }
+        } else {
+            col.rules[ruleName] = value;
+        }
+    }
+
+    // Rimuovi segnaposto _activeType quando si salva un valore reale
+    if (ruleName !== '_activeType' && ruleName !== 'required') {
+        delete col.rules._activeType;
+    }
+
+    // Forza required sulla key
+    if (colDef?.key) col.rules.required = true;
+    if (colDef) col.type = colDef.type;
+
+    state.schemas[tableId][colName] = col;
+    saveState();
+}
+
+
+
+// ============================================================
+// CELL CHANGE HANDLER
+// ============================================================
+function onCellChange(el) {
+    // Mantenuto per compatibilità con handler inline nei modali
+}
+
+
+// ============================================================
+// HANDLER NOMINATI - definiti UNA VOLTA SOLA fuori da attachEvents
+// ============================================================
+async function _clickHandler(e) {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    if (btn._handling) return;
+    btn._handling = true;
+    try {
+        await handleAction(btn.dataset.action, btn.dataset.value, e);
+    } finally {
+        btn._handling = false;
+    }
+}
+
+function _inputHandler(e) {
+    if (e.target.id === 'dt-search') {
+        state.dtSearchTerm = e.target.value;
+        const filtered = state.datatables.filter(dt =>
+            dt.name.toLowerCase().includes(state.dtSearchTerm.toLowerCase())
+        );
+        const tbody = document.querySelector('#app tbody');
+        if (tbody && state.activeTab === 'datatables') {
+            tbody.innerHTML = filtered.length === 0
+                ? '<tr><td colspan="6" class="px-4 py-8 text-center text-gray-400">Nessuna datatable trovata</td></tr>'
+                : filtered.map(dt => buildDatatableRow(dt)).join('');
+        }
+    }
+    if (e.target.id === 'row-search') {
+        state.rowSearchTerm = e.target.value;
+        const tbody   = document.querySelector('#rows-table-container tbody');
+        const counter = document.getElementById('rows-counter');
+        if (tbody && state.activeTab === 'editor') {
+            const cols   = getTableColumns();
+            const schema = state.schemas[state.currentTable?.id] || {};
+            const term   = state.rowSearchTerm.toLowerCase();
+            const rows   = term
+                ? state.rows.filter(row => Object.values(row).some(v => String(v).toLowerCase().includes(term)))
+                : state.rows;
+            tbody.innerHTML = rows.length === 0
+                ? `<tr><td colspan="${cols.length + 2}" class="px-4 py-8 text-center text-gray-400">Nessun risultato per la ricerca.</td></tr>`
+                : rows.map((row, idx) => buildExistingRow(row, cols, schema, idx)).join('');
+            if (counter) {
+                counter.textContent = state.rowSearchTerm
+                    ? `${rows.length} risultati su ${state.rows.length}`
+                    : `${rows.length} righe totali`;
+            }
+        }
+    }
+}
+// ============================================================
+// ENUM API SEARCH HELPERS
+// ============================================================
+function showEnumList(listId) {
+    const list = document.getElementById(listId);
+    if (list) list.classList.remove('hidden');
+}
+
+
+
+function hideEnumListDelayed(listId) {
+    setTimeout(() => {
+        const list = document.getElementById(listId);
+        if (list) list.classList.add('hidden');
+    }, 200);
+}
+
+function filterEnumList(listId, endpoint, query) {
+    const list = document.getElementById(listId);
+    if (!list) return;
+    const results = cacheSearch(endpoint, query);
+    if (results.length === 0) {
+        list.innerHTML = `
+            <div class="px-3 py-3 text-gray-400 text-sm italic text-center">
+                Nessun risultato per "${query}"
+            </div>`;
+    } else {
+        list.innerHTML = results.map(opt => `
+            <div class="px-3 py-2 hover:bg-blue-50 cursor-pointer
+                        flex items-center justify-between"
+                 data-id="${opt.id}"
+                 data-name="${opt.name}"
+                 data-inputid="${listId.replace('list-', 'search-')}"
+                 data-rowref="${listId.replace('list-', '').split('-').slice(0,-1).join('-')}"
+                 data-col="${listId.split('-').pop()}"
+                 onmousedown="selectEnumOption(this)">
+                <span class="text-gray-800">${opt.name}</span>
+                <span class="text-gray-300 font-mono text-xs ml-2">${opt.id.slice(0,8)}…</span>
+            </div>`).join('');
+    }
+    list.classList.remove('hidden');
+}
+
+function selectEnumOption(el) {
+    const id      = el.dataset.id;
+    const name    = el.dataset.name;
+    const inputId = el.dataset.inputid;
+    const rowRef  = el.dataset.rowref;
+    const colName = el.dataset.col;
+
+    // Aggiorna testo visibile
+    const searchInput = document.getElementById(inputId);
+    if (searchInput) searchInput.value = name;
+
+    // Aggiorna hidden con GUID
+    const hiddenInput = document.querySelector(
+        `input[type="hidden"][data-rowref="${rowRef}"][data-col="${colName}"]`
+    );
+    if (hiddenInput) {
+        hiddenInput.value = id;
+        onCellChange(hiddenInput);
+    }
+
+    // Chiudi dropdown
+    const list = el.closest('div[id^="list-"]');
+    if (list) list.classList.add('hidden');
+}
+
+// ============================================================
+// ATTACH EVENTS
+// ============================================================
+function attachEvents() {
+    const root = document.getElementById('app');
+    if (!root) return;
+
+    // removeEventListener funziona SOLO con funzioni nominate
+    // quindi rimuove il vecchio prima di aggiungere il nuovo
+    root.removeEventListener('click', _clickHandler);
+    root.removeEventListener('input', _inputHandler);
+    root.addEventListener('click', _clickHandler);
+    root.addEventListener('input', _inputHandler);
+
+    // CSV: usa onchange invece di addEventListener (si sovrascrive da solo)
+    const csvInput = root.querySelector('#csv-input');
+    if (csvInput) {
+        csvInput.onchange = (e) => {
+            if (e.target.files[0]) handleCSVUpload(e.target.files[0]);
+        };
+    }
+}
+
+
+// ============================================================
+// HANDLE ACTION — dispatcher centrale
+// ============================================================
+async function handleAction(action, value, e) {
+    switch (action) {
+
+        // ── NAVIGAZIONE TAB ──────────────────────────────────
+        case 'tab':
+            state.activeTab = value;
+            render();
+            break;
+
+        // ── LOGOUT ───────────────────────────────────────────
+        case 'logout':
+            doLogout();
+            break;
+
+        // ── DATATABLES ───────────────────────────────────────
+        case 'refresh-datatables':
+            showToast('info', '🔄 Aggiornamento datatables...');
+            try {
+                await loadDatatables();
+                showToast('success', `✅ ${state.datatables.length} datatables caricate`);
+                render();
+            } catch(err) {
+                showToast('error', 'Errore: ' + err.message);
+            }
+            break;
+
+        case 'open-schema':
+            try {
+                state.currentTable   = state.datatables.find(dt => dt.id === value);
+                state.currentTableDef = null;
+                state.activeTab      = 'schema';
+                render();
+                const def = await loadTableDef(value);
+                // Inizializza schema locale se non esiste
+                if (!state.schemas[value]) {
+                    const cols = getTableColumns();
+                    const auto = {};
+                    cols.forEach(c => { auto[c.name] = { type: c.type, rules: {} }; });
+                    state.schemas[value] = auto;
+                    saveState();
+                }
+                render();
+            } catch(err) {
+                showToast('error', 'Errore caricamento schema: ' + err.message);
+            }
+            break;
+
+            case 'open-editor':
+                try {
+                    state.currentTable    = state.datatables.find(dt => dt.id === value);
+                    state.currentTableDef = null;
+                    state.activeTab       = 'editor';
+                    state.rows            = [];
+                    state.rowSearchTerm   = '';
+                    await loadTableDef(value);
+                    await loadRows(value);
+                    render();
+                } catch(err) {
+                    showToast('error', 'Errore apertura editor: ' + err.message);
+                    render();
+                }
+                break;
+
+
+        // ── SCHEMA ───────────────────────────────────────────
+        case 'toggle-schema-col':
+            state.schemaEditCol = state.schemaEditCol === value ? null : value;
+            render();
+            break;
+
+        case 'save-schema': {
+            const tableId = state.currentTable?.id;
+            if (!tableId) break;
+            saveSchema(tableId, state.schemas[tableId] || {});
+            showToast('success', '✅ Schema salvato in localStorage');
+            break;
+        }
+
+        // ── CACHE ────────────────────────────────────────────
+        case 'add-cache-config': {
+            const label    = document.getElementById('new-cache-label')?.value?.trim();
+            const endpoint = document.getElementById('new-cache-endpoint')?.value?.trim();
+            if (!label || !endpoint) {
+                showToast('warn', '⚠️ Inserisci label ed endpoint');
+                break;
+            }
+            // Normalizza: assicura inizio con /
+            const ep = endpoint.startsWith('/') ? endpoint : '/' + endpoint;
+            // Evita duplicati
+            if (state.cacheConfigs.find(c => c.endpoint === ep)) {
+                showToast('warn', '⚠️ Endpoint già presente');
+                break;
+            }
+            state.cacheConfigs.push({ label, endpoint: ep });
+            saveState();
+            showToast('success', `✅ Aggiunto: ${label}`);
+            render();
+            // Refresh automatico del nuovo endpoint
+            refreshCacheEndpoint(ep, label, true);
+            break;
+        }
+
+        case 'refresh-cache': {
+            const cfg = state.cacheConfigs[parseInt(value)];
+            if (!cfg) break;
+            await refreshCacheEndpoint(cfg.endpoint, cfg.label, true);
+            break;
+        }
+
+        case 'remove-cache-config': {
+            const idx = parseInt(value);
+            const cfg = state.cacheConfigs[idx];
+            if (!cfg) break;
+            if (!confirm(`Rimuovere la cache "${cfg.label}"?`)) break;
+            state.cacheConfigs.splice(idx, 1);
+            delete state.caches[cfg.endpoint];
+            saveState();
+            showToast('info', `🗑️ Cache "${cfg.label}" rimossa`);
+            render();
+            break;
+        }
+
+        // ── EDITOR — NUOVE RIGHE ─────────────────────────────
+        case 'add-new-row': {
+            if (!state.currentTableDef) {
+                await loadTableDef(state.currentTable.id);
+            }
+            const cols = getTableColumns();
+            if (!cols.length) { showToast('error', 'Nessuna colonna trovata'); break; }
+            const empty = {};
+            cols.forEach(c => {
+                if (c.key) {
+                    empty[c.name] = '';
+                } else if (c.type === 'boolean') {
+                    empty[c.name] = c.default !== null ? c.default : false;
+                } else if (c.type === 'number' || c.type === 'integer') {
+                    empty[c.name] = c.default !== null ? c.default : 0;
+                } else {
+                    empty[c.name] = c.default !== null ? c.default : '';
+                }
+            });
+            openNewRowModal(empty);
+            break;
+        }
+
+        case 'export-csv':
+            exportCSV();
+            break;
+
+        // ── EDITOR — RIGHE ESISTENTI ─────────────────────────
+        case 'reload-rows': {
+            const tableId = state.currentTable?.id;
+            if (!tableId) break;
+            await loadRows(tableId);
+            showToast('success', `✅ ${state.rows.length} righe caricate`);
+            render();
+            break;
+        }
+
+        case 'edit-row':
+            openEditModal(value);
+            break;
+
+        case 'delete-row': {
+            const tableId = state.currentTable?.id;
+            if (!tableId) break;
+            if (!confirm(`Eliminare la riga con key "${value}"?`)) break;
+            try {
+                await deleteRow(tableId, value);
+                state.rows = state.rows.filter(r => getRowKey(r) !== value);
+                delete state.pendingRows[value];
+                showToast('success', '✅ Riga eliminata');
+                render();
+            } catch(err) {
+                showToast('error', 'Errore eliminazione: ' + err.message);
+            }
+            break;
+        }
+
+        case 'save-pending': {
+            const tableId = state.currentTable?.id;
+            if (!tableId || state.saving) break;
+
+            const pending = Object.entries(state.pendingRows);
+            if (!pending.length) break;
+
+            // Valida TUTTO prima di salvare
+            let hasErrors = false;
+            for (const [key, changes] of pending) {
+                const original = state.rows.find(r => getRowKey(r) === key);
+                if (!original) continue;
+                const merged = coerceRowTypes(Object.assign({}, original, changes));
+                const vAll   = validateRow(merged);
+                const errors = Object.entries(vAll).filter(([, v]) => !v.valid);
+                if (errors.length > 0) {
+                    hasErrors = true;
+                    showToast('error',
+                        `Riga "${key}": ` +
+                        errors.map(([c, v]) => c + ': ' + v.errors[0]).join(' | ')
+                    );
+                }
+            }
+            if (hasErrors) {
+                showToast('warn', '⚠️ Correggi gli errori prima di salvare');
+                break;  // BLOCCA il salvataggio
+            }
+
+            state.saving = true;
+            showToast('info', 'Salvataggio ' + pending.length + ' righe...');
+            let ok = 0, fail = 0;
+
+            for (const [key, changes] of pending) {
+                const original = state.rows.find(r => getRowKey(r) === key);
+                if (!original) continue;
+                const merged = coerceRowTypes(Object.assign({}, original, changes));
+                try {
+                    await saveRow(tableId, merged, false);
+                    const idx = state.rows.findIndex(r => getRowKey(r) === key);
+                    if (idx >= 0) state.rows[idx] = merged;
+                    delete state.pendingRows[key];
+                    ok++;
+                } catch(e) {
+                    fail++;
+                    showToast('error', 'Errore riga ' + key + ': ' + e.message);
+                }
+            }
+            state.saving = false;
+            showToast(fail === 0 ? 'success' : 'warn',
+                'Salvate: ' + ok + ' OK' + (fail > 0 ? ', ' + fail + ' errori' : ''));
+            render();
+            break;
+        }
+
+
+        case 'discard-pending':
+            state.pendingRows = {};
+            showToast('info', '↩️ Modifiche annullate');
+            render();
+            break;
+
+        // ── CSV ──────────────────────────────────────────────
+        case 'confirm-csv':
+            await confirmCSVImport();
+            break;
+
+        case 'cancel-csv':
+            state.csvPreview = null;
+            render();
+            break;
+
+        default:
+            console.warn('Action non gestita:', action, value);
+    }
+}
+window.addEventListener('unhandledrejection', (e) => {
+    console.error('Unhandled rejection:', e.reason);
+    try { showToast('error', 'Errore inatteso: ' + (e.reason?.message || String(e.reason))); }
+    catch(ex) { console.error(ex); }
+});
+
+window.addEventListener('error', (e) => {
+    console.error('Global error:', e.message);
+    try { showToast('error', 'Errore JS: ' + e.message); }
+    catch(ex) { console.error(ex); }
+});
+window.addEventListener('popstate', () => {
+    render();
+});
+setInterval(() => {
+    const expiry = localStorage.getItem('genesys_token_expiry');
+    if (!expiry || !state.isAuthenticated) return;
+    const minLeft = Math.round((parseInt(expiry) - Date.now()) / 60000);
+    if (minLeft === 5) {
+        showToast('warn', 'Token in scadenza tra ' + minLeft + ' minuti');
+    }
+    if (minLeft <= 0) {
+        showToast('error', 'Token scaduto - effettua nuovamente il login');
+        doLogout();
+        return;
+    }
+    const badge = document.querySelector('.genesys-auth-badge');
+    if (badge) badge.textContent = 'Autenticato - ' + minLeft + 'min';
+}, 60000);
+checkGenesysAuth();
+</script>
+</body>
+</html>
