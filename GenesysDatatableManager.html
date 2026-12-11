@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Genesys Cloud Datatable Admin</title>
     <link rel="stylesheet" href="./shared/gc-theme.css">
-    <script src="./shared/gc-auth.js"></script>
+    <script src="./shared/gc-auth.js?v=20261211-1"></script>
     <script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
     <script src="https://unpkg.com/fuse.js@7.0.0/dist/fuse.min.js"></script>
     <script src="https://cdn.tailwindcss.com"></script>
@@ -135,8 +135,10 @@ async function onAuthenticatedInit() {
     state.loading = true;
     render();
     try { await loadDatatables(); } catch(e) { showToast('error', 'Errore datatables: ' + e.message); }
-    for (const cfg of state.cacheConfigs) {
-        refreshCacheEndpoint(cfg.endpoint, cfg.label, false).catch(() => {});
+    if (state.isAuthenticated) {
+        for (const cfg of state.cacheConfigs) {
+            refreshCacheEndpoint(cfg.endpoint, cfg.label, false).catch(() => {});
+        }
     }
     state.loading = false;
     render();
@@ -210,8 +212,22 @@ function doLogout() {
 // ============================================================
 // API HELPERS
 // ============================================================
+function handleSessionExpired() {
+    const wasAuth = state.isAuthenticated;
+    gcAuth.clearToken();
+    state.isAuthenticated = false;
+    if (wasAuth) {
+        showToast('error', 'Sessione scaduta, effettua nuovamente il login');
+    }
+    render();
+}
+
 async function apiFetch(path, opts = {}, retryCount = 0) {
     const token = gcAuth.getToken();
+    if (!token) {
+        handleSessionExpired();
+        return null;
+    }
     const url   = path.startsWith('http') ? path : getApiBase() + path;
     const res   = await fetch(url, {
         ...opts,
@@ -222,10 +238,7 @@ async function apiFetch(path, opts = {}, retryCount = 0) {
         }
     });
     if (res.status === 401) {
-        gcAuth.clearToken();
-        state.isAuthenticated = false;
-        showToast('error', 'Sessione scaduta, effettua nuovamente il login');
-        render();
+        handleSessionExpired();
         return null;
     }
     if (res.status === 429 && retryCount < 3) {
@@ -657,7 +670,7 @@ function renderToasts() {
     const el = document.getElementById('toast-root');
     if (!el) return;
     el.innerHTML = state.toasts.map(function(t) {
-        return '<div style="' + (colors[t.type] || 'background:#374151') + ';color:white;padding:12px 16px;border-radius:8px;box-shadow:0 4px 6px rgba(0,0,0,0.1);font-size:14px;max-width:320px;display:flex;align-items:flex-start;gap:8px;margin-bottom:8px;">'
+        return '<div style="pointer-events:auto;' + (colors[t.type] || 'background:#374151') + ';color:white;padding:12px 16px;border-radius:8px;box-shadow:0 4px 6px rgba(0,0,0,0.1);font-size:14px;max-width:320px;display:flex;align-items:flex-start;gap:8px;margin-bottom:8px;">'
             + '<span style="flex:1">' + t.msg + '</span>'
             + '<button onclick="dismissToast(' + t.id + ')" style="background:none;border:none;color:white;cursor:pointer;font-size:18px;line-height:1;opacity:0.8;">&times;</button>'
             + '</div>';
@@ -845,11 +858,17 @@ function render() {
 function saveAuthSettings() {
     const regionEl   = document.getElementById('cfg-region');
     const clientIdEl = document.getElementById('cfg-client-id');
+    const updates = {};
     if (regionEl && regionEl.value.trim()) {
-        safeStorage.setItem(STORAGE_KEY + '_region', regionEl.value.trim());
+        updates.region = regionEl.value.trim();
+        safeStorage.setItem(STORAGE_KEY + '_region', updates.region);
     }
     if (clientIdEl && clientIdEl.value.trim()) {
-        safeStorage.setItem(STORAGE_KEY + '_client_id', clientIdEl.value.trim());
+        updates.clientId = clientIdEl.value.trim();
+        safeStorage.setItem(STORAGE_KEY + '_client_id', updates.clientId);
+    }
+    if (Object.keys(updates).length > 0) {
+        gcAuth.setConfig(updates);
     }
     showToast('success', '✅ Configurazione OAuth salvata');
     render();
@@ -897,8 +916,24 @@ function buildLoginPage() {
 // ============================================================
 // HEADER
 // ============================================================
+function getTokenExpiry() {
+    if (typeof gcAuth.getTokenInfo === 'function') {
+        return gcAuth.getTokenInfo()?.expiresAt || null;
+    }
+    try {
+        const cfg = gcAuth.getConfig();
+        const key = `gc_shared_token_${cfg.region}_${cfg.clientId || 'default'}_v1`;
+        const raw = sessionStorage.getItem(key) || localStorage.getItem(key);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && parsed.expiresAt) return parsed.expiresAt;
+        }
+    } catch {}
+    return null;
+}
+
 function buildHeader() {
-    const expiry  = gcAuth.getTokenInfo()?.expiresAt;
+    const expiry  = getTokenExpiry();
     const minLeft = expiry ? Math.max(0, Math.round((expiry - Date.now()) / 60000)) : 0;
     return `
         <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 bg-white">
@@ -2904,7 +2939,7 @@ window.addEventListener('popstate', () => {
     render();
 });
 setInterval(() => {
-    const expiry = gcAuth.getTokenInfo()?.expiresAt;
+    const expiry = getTokenExpiry();
     if (!expiry || !state.isAuthenticated) return;
     const minLeft = Math.round((expiry - Date.now()) / 60000);
     if (minLeft === 5) {
