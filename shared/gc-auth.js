@@ -137,17 +137,22 @@
       return `gc_auth_token_${appKey}_${r}_v1`;
     }
 
-    function getToken() {
+    function getTokenInfo() {
       const raw = safeGet('sessionStorage', tokenStorageKey()) || safeGet('localStorage', tokenStorageKey());
       if (!raw) return null;
       try {
         const parsed = JSON.parse(raw);
         if (parsed && parsed.token && (!parsed.expiresAt || parsed.expiresAt > Date.now() + 60000)) {
-          return parsed.token;
+          return parsed;
         }
       } catch {}
       clearToken();
       return null;
+    }
+
+    function getToken() {
+      const info = getTokenInfo();
+      return info ? info.token : null;
     }
 
     function storeToken(token, expiresInSeconds) {
@@ -236,7 +241,7 @@
 
       setConfig({ clientId: pkce.clientId, region: pkce.region });
       storeToken(data.access_token, data.expires_in);
-      return data.access_token;
+      return { token: data.access_token, expiresIn: data.expires_in };
     }
 
     function notifyOpener(payload) {
@@ -287,14 +292,14 @@
         }
 
         try {
-          const token = await exchangeCode(code, returnedState);
+          const result = await exchangeCode(code, returnedState);
           if (isPopup) {
-            notifyOpener({ type: 'gc_oauth_result', appKey, token });
+            notifyOpener({ type: 'gc_oauth_result', appKey, token: result.token, expiresIn: result.expiresIn });
             setTimeout(() => global.close(), 200);
-            return { handled: true, isPopup: true, token };
+            return { handled: true, isPopup: true, token: result.token };
           }
           cleanUrlParams();
-          return { handled: true, isPopup: false, token };
+          return { handled: true, isPopup: false, token: result.token };
         } catch (err) {
           if (isPopup) {
             notifyOpener({ type: 'gc_oauth_result', appKey, error: err.message });
@@ -378,6 +383,8 @@
           if (payload.error) {
             finishError(payload.error);
           } else if (payload.token) {
+            // Salva il token anche nel contesto dell'opener/iframe (evita bug da Storage Partitioning)
+            storeToken(payload.token, payload.expiresIn);
             finishSuccess(payload.token);
           }
         }
@@ -431,6 +438,7 @@
       getConfig,
       setConfig,
       getToken,
+      getTokenInfo,
       storeToken,
       clearToken,
       isAuthenticated,

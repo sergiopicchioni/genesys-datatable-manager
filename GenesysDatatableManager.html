@@ -888,8 +888,8 @@ function buildLoginPage() {
 // HEADER
 // ============================================================
 function buildHeader() {
-    const expiry  = safeStorage.getItem('genesys_token_expiry');
-    const minLeft = expiry ? Math.max(0, Math.round((parseInt(expiry) - Date.now()) / 60000)) : 0;
+    const expiry  = gcAuth.getTokenInfo()?.expiresAt;
+    const minLeft = expiry ? Math.max(0, Math.round((expiry - Date.now()) / 60000)) : 0;
     return `
         <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 bg-white">
             <div class="flex items-center gap-3">
@@ -2894,9 +2894,9 @@ window.addEventListener('popstate', () => {
     render();
 });
 setInterval(() => {
-    const expiry = safeStorage.getItem('genesys_token_expiry');
+    const expiry = gcAuth.getTokenInfo()?.expiresAt;
     if (!expiry || !state.isAuthenticated) return;
-    const minLeft = Math.round((parseInt(expiry) - Date.now()) / 60000);
+    const minLeft = Math.round((expiry - Date.now()) / 60000);
     if (minLeft === 5) {
         showToast('warn', 'Token in scadenza tra ' + minLeft + ' minuti');
     }
