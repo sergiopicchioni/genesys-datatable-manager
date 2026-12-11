@@ -53,18 +53,34 @@
 'use strict';
 
 // ============================================================
-// CONFIG
+// CONFIG & SAFE STORAGE (fallback in memoria se localStorage bloccato in iframe)
 // ============================================================
 const DEFAULT_CLIENT_ID    = '3f58b8d4-f9e5-4107-a51b-84f8cc913af3';
 const DEFAULT_REGION       = 'mypurecloud.ie';
 const GENESYS_REDIRECT_URI = window.location.origin + window.location.pathname;
 const STORAGE_KEY          = 'genesys_dt_admin';
 
+const _memStorage = {};
+const safeStorage = {
+    getItem(k) {
+        try { const v = localStorage.getItem(k); if (v !== null) return v; } catch(e) {}
+        return _memStorage[k] ?? null;
+    },
+    setItem(k, v) {
+        _memStorage[k] = String(v);
+        try { localStorage.setItem(k, String(v)); } catch(e) {}
+    },
+    removeItem(k) {
+        delete _memStorage[k];
+        try { localStorage.removeItem(k); } catch(e) {}
+    }
+};
+
 function getGenesysClientId() {
-    return localStorage.getItem(STORAGE_KEY + '_client_id') || DEFAULT_CLIENT_ID;
+    return safeStorage.getItem(STORAGE_KEY + '_client_id') || DEFAULT_CLIENT_ID;
 }
 function getGenesysRegion() {
-    return localStorage.getItem(STORAGE_KEY + '_region') || DEFAULT_REGION;
+    return safeStorage.getItem(STORAGE_KEY + '_region') || DEFAULT_REGION;
 }
 function getApiBase() {
     return `https://api.${getGenesysRegion()}`;
@@ -76,9 +92,9 @@ function getApiBase() {
 const state = {
     isAuthenticated  : false,
     datatables       : [],
-    schemas          : JSON.parse(localStorage.getItem(STORAGE_KEY + '_schemas') || '{}'),
-    caches           : JSON.parse(localStorage.getItem(STORAGE_KEY + '_caches')  || '{}'),
-    cacheConfigs     : JSON.parse(localStorage.getItem(STORAGE_KEY + '_cacheconfigs') || JSON.stringify([
+    schemas          : JSON.parse(safeStorage.getItem(STORAGE_KEY + '_schemas') || '{}'),
+    caches           : JSON.parse(safeStorage.getItem(STORAGE_KEY + '_caches')  || '{}'),
+    cacheConfigs     : JSON.parse(safeStorage.getItem(STORAGE_KEY + '_cacheconfigs') || JSON.stringify([
         { label:'Queues',          endpoint:'/routing/queues' },
         { label:'Users',           endpoint:'/users' },
         { label:'Schedules',       endpoint:'/architect/schedules' },
@@ -135,7 +151,7 @@ async function onAuthenticatedInit() {
 async function loginGenesys() {
     const verifier  = generateCodeVerifier();
     const challenge = await generateCodeChallenge(verifier);
-    localStorage.setItem('pkce_verifier', verifier);
+    safeStorage.setItem('pkce_verifier', verifier);
     const url = `https://login.${getGenesysRegion()}/oauth/authorize`
         + `?response_type=code`
         + `&client_id=${encodeURIComponent(getGenesysClientId())}`
@@ -173,6 +189,7 @@ window.addEventListener('message', async (e) => {
             return;
         }
         if (e.data.code && !state.isAuthenticated) {
+            showToast('info', 'Codice OAuth ricevuto, accesso in corso...');
             const ok = await exchangeCodeForToken(e.data.code);
             if (ok) {
                 await onAuthenticatedInit();
@@ -182,7 +199,7 @@ window.addEventListener('message', async (e) => {
 });
 
 async function exchangeCodeForToken(code) {
-    const verifier = localStorage.getItem('pkce_verifier');
+    const verifier = safeStorage.getItem('pkce_verifier');
     if (!verifier) { showToast('error', 'PKCE verifier mancante – riprova'); return false; }
     try {
         const res = await fetch(`https://login.${getGenesysRegion()}/oauth/token`, {
@@ -198,9 +215,9 @@ async function exchangeCodeForToken(code) {
         });
         const data = await res.json();
         if (!data.access_token) throw new Error(data.error_description || 'Token non ricevuto');
-        localStorage.setItem('genesys_token',        data.access_token);
-        localStorage.setItem('genesys_token_expiry', Date.now() + (data.expires_in || 86400) * 1000);
-        localStorage.removeItem('pkce_verifier');
+        safeStorage.setItem('genesys_token',        data.access_token);
+        safeStorage.setItem('genesys_token_expiry', Date.now() + (data.expires_in || 86400) * 1000);
+        safeStorage.removeItem('pkce_verifier');
         return true;
     } catch(e) {
         showToast('error', '❌ Auth error: ' + e.message);
@@ -249,13 +266,13 @@ async function checkGenesysAuth() {
         return;
     }
 
-    const token  = localStorage.getItem('genesys_token');
-    const expiry = localStorage.getItem('genesys_token_expiry');
+    const token  = safeStorage.getItem('genesys_token');
+    const expiry = safeStorage.getItem('genesys_token_expiry');
     if (token && expiry && Date.now() < parseInt(expiry)) {
         await onAuthenticatedInit();
     } else {
-        localStorage.removeItem('genesys_token');
-        localStorage.removeItem('genesys_token_expiry');
+        safeStorage.removeItem('genesys_token');
+        safeStorage.removeItem('genesys_token_expiry');
         state.isAuthenticated = false;
         state.loading = false;
         render();
@@ -263,8 +280,8 @@ async function checkGenesysAuth() {
 }
 
 function doLogout() {
-    localStorage.removeItem('genesys_token');
-    localStorage.removeItem('genesys_token_expiry');
+    safeStorage.removeItem('genesys_token');
+    safeStorage.removeItem('genesys_token_expiry');
     state.isAuthenticated = false;
     state.datatables = [];
     state.currentTable = null;
@@ -278,7 +295,7 @@ function doLogout() {
 // API HELPERS
 // ============================================================
 async function apiFetch(path, opts = {}, retryCount = 0) {
-    const token = localStorage.getItem('genesys_token');
+    const token = safeStorage.getItem('genesys_token');
     const url   = path.startsWith('http') ? path : getApiBase() + path;
     const res   = await fetch(url, {
         ...opts,
@@ -289,8 +306,8 @@ async function apiFetch(path, opts = {}, retryCount = 0) {
         }
     });
     if (res.status === 401) {
-        localStorage.removeItem('genesys_token');
-        localStorage.removeItem('genesys_token_expiry');
+        safeStorage.removeItem('genesys_token');
+        safeStorage.removeItem('genesys_token_expiry');
         state.isAuthenticated = false;
         showToast('error', 'Sessione scaduta, effettua nuovamente il login');
         render();
@@ -647,9 +664,9 @@ function getCacheOptions(endpoint) {
 // STATE PERSISTENCE
 // ============================================================
 function saveState() {
-    localStorage.setItem(STORAGE_KEY + '_schemas',      JSON.stringify(state.schemas));
-    localStorage.setItem(STORAGE_KEY + '_caches',       JSON.stringify(state.caches));
-    localStorage.setItem(STORAGE_KEY + '_cacheconfigs', JSON.stringify(state.cacheConfigs));
+    safeStorage.setItem(STORAGE_KEY + '_schemas',      JSON.stringify(state.schemas));
+    safeStorage.setItem(STORAGE_KEY + '_caches',       JSON.stringify(state.caches));
+    safeStorage.setItem(STORAGE_KEY + '_cacheconfigs', JSON.stringify(state.cacheConfigs));
 }
 
 function saveSchema(tableId, schema) {
@@ -914,10 +931,10 @@ function saveAuthSettings() {
     const regionEl   = document.getElementById('cfg-region');
     const clientIdEl = document.getElementById('cfg-client-id');
     if (regionEl && regionEl.value.trim()) {
-        localStorage.setItem(STORAGE_KEY + '_region', regionEl.value.trim());
+        safeStorage.setItem(STORAGE_KEY + '_region', regionEl.value.trim());
     }
     if (clientIdEl && clientIdEl.value.trim()) {
-        localStorage.setItem(STORAGE_KEY + '_client_id', clientIdEl.value.trim());
+        safeStorage.setItem(STORAGE_KEY + '_client_id', clientIdEl.value.trim());
     }
     showToast('success', '✅ Configurazione OAuth salvata');
     render();
@@ -966,7 +983,7 @@ function buildLoginPage() {
 // HEADER
 // ============================================================
 function buildHeader() {
-    const expiry  = localStorage.getItem('genesys_token_expiry');
+    const expiry  = safeStorage.getItem('genesys_token_expiry');
     const minLeft = expiry ? Math.max(0, Math.round((parseInt(expiry) - Date.now()) / 60000)) : 0;
     return `
         <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100 bg-white">
@@ -2972,7 +2989,7 @@ window.addEventListener('popstate', () => {
     render();
 });
 setInterval(() => {
-    const expiry = localStorage.getItem('genesys_token_expiry');
+    const expiry = safeStorage.getItem('genesys_token_expiry');
     if (!expiry || !state.isAuthenticated) return;
     const minLeft = Math.round((parseInt(expiry) - Date.now()) / 60000);
     if (minLeft === 5) {
