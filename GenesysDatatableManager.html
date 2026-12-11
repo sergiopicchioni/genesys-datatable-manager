@@ -115,6 +115,23 @@ async function generateCodeChallenge(verifier) {
         .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
 }
 
+function isInsideIframe() {
+    try { return window.self !== window.top; }
+    catch(e) { return true; }
+}
+
+async function onAuthenticatedInit() {
+    state.isAuthenticated = true;
+    state.loading = true;
+    render();
+    try { await loadDatatables(); } catch(e) { showToast('error', 'Errore datatables: ' + e.message); }
+    for (const cfg of state.cacheConfigs) {
+        refreshCacheEndpoint(cfg.endpoint, cfg.label, false).catch(() => {});
+    }
+    state.loading = false;
+    render();
+}
+
 async function loginGenesys() {
     const verifier  = generateCodeVerifier();
     const challenge = await generateCodeChallenge(verifier);
@@ -125,8 +142,48 @@ async function loginGenesys() {
         + `&redirect_uri=${encodeURIComponent(GENESYS_REDIRECT_URI)}`
         + `&code_challenge=${challenge}`
         + `&code_challenge_method=S256`;
+
+    // Se l'app è dentro un iframe (es. Genesys Cloud Apps), login.mypurecloud.*
+    // blocca il framing con CSP frame-ancestors 'none': apriamo una popup OAuth.
+    if (isInsideIframe()) {
+        const w = 520, h = 680;
+        const left = Math.round((screen.width - w) / 2);
+        const top  = Math.round((screen.height - h) / 2);
+        const popup = window.open(
+            url,
+            'genesys_oauth_popup',
+            `width=${w},height=${h},left=${left},top=${top},menubar=no,toolbar=no,status=no`
+        );
+        if (!popup || popup.closed) {
+            showToast('warn', 'Popup bloccato dal browser: consenti i popup per effettuare il login da Genesys Apps');
+        } else {
+            showToast('info', 'Completa il login nella finestra popup...');
+        }
+        return;
+    }
+
     window.location.href = url;
 }
+
+window.addEventListener('message', async (e) => {
+    if (e.origin !== window.location.origin) return;
+    if (e.data?.type === 'genesys_oauth_done') {
+        if (e.data.ok && !state.isAuthenticated) {
+            await onAuthenticatedInit();
+        } else if (!e.data.ok) {
+            showToast('error', 'Autenticazione fallita nella finestra popup');
+        }
+    }
+});
+
+window.addEventListener('storage', async (e) => {
+    if (e.key === 'genesys_token' && e.newValue && !state.isAuthenticated) {
+        const expiry = localStorage.getItem('genesys_token_expiry');
+        if (expiry && Date.now() < parseInt(expiry)) {
+            await onAuthenticatedInit();
+        }
+    }
+});
 
 async function exchangeCodeForToken(code) {
     const verifier = localStorage.getItem('pkce_verifier');
@@ -161,31 +218,38 @@ async function checkGenesysAuth() {
     if (code) {
         const ok = await exchangeCodeForToken(code);
         window.history.replaceState({}, document.title, window.location.pathname);
-        if (!ok) { state.loading = false; render(); return; }
-        state.isAuthenticated = true;
-    } else {
-        const token  = localStorage.getItem('genesys_token');
-        const expiry = localStorage.getItem('genesys_token_expiry');
-        if (token && expiry && Date.now() < parseInt(expiry)) {
-            state.isAuthenticated = true;
-        } else {
-            localStorage.removeItem('genesys_token');
-            localStorage.removeItem('genesys_token_expiry');
-            state.isAuthenticated = false;
-            state.loading = false;
-            render();
+
+        // Se siamo nella popup aperta dall'iframe Genesys Apps, notifica e chiudi
+        if (window.opener && !window.opener.closed) {
+            try {
+                window.opener.postMessage({ type: 'genesys_oauth_done', ok }, window.location.origin);
+            } catch(err) { /* ignore */ }
+            window.close();
+            const app = document.getElementById('app');
+            if (app) {
+                app.innerHTML = `<div class="max-w-md mx-auto mt-20 bg-white shadow rounded-xl p-6 text-center">
+                    <p class="text-sm font-medium text-gray-700">${ok ? '✅ Autenticazione completata! Puoi chiudere questa finestra.' : '❌ Errore di autenticazione.'}</p>
+                </div>`;
+            }
             return;
         }
+
+        if (!ok) { state.loading = false; render(); return; }
+        await onAuthenticatedInit();
+        return;
     }
-    if (state.isAuthenticated) {
-        try { await loadDatatables(); } catch(e) { showToast('error', 'Errore datatables: ' + e.message); }
-        // Auto-refresh cache all'avvio (silenzioso)
-        for (const cfg of state.cacheConfigs) {
-            refreshCacheEndpoint(cfg.endpoint, cfg.label, false).catch(() => {});
-        }
+
+    const token  = localStorage.getItem('genesys_token');
+    const expiry = localStorage.getItem('genesys_token_expiry');
+    if (token && expiry && Date.now() < parseInt(expiry)) {
+        await onAuthenticatedInit();
+    } else {
+        localStorage.removeItem('genesys_token');
+        localStorage.removeItem('genesys_token_expiry');
+        state.isAuthenticated = false;
+        state.loading = false;
+        render();
     }
-    state.loading = false;
-    render();
 }
 
 function doLogout() {
