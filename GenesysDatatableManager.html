@@ -5,6 +5,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Genesys Cloud Datatable Admin</title>
+    <link rel="stylesheet" href="./shared/gc-theme.css">
+    <script src="./shared/gc-auth.js"></script>
     <script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
     <script src="https://unpkg.com/fuse.js@7.0.0/dist/fuse.min.js"></script>
     <script src="https://cdn.tailwindcss.com"></script>
@@ -76,11 +78,17 @@ const safeStorage = {
     }
 };
 
+const gcAuth = window.GCAuth.createClient({
+    appKey: 'dbmanager',
+    defaultClientId: DEFAULT_CLIENT_ID,
+    defaultRegion: DEFAULT_REGION
+});
+
 function getGenesysClientId() {
-    return safeStorage.getItem(STORAGE_KEY + '_client_id') || DEFAULT_CLIENT_ID;
+    return gcAuth.getConfig().clientId || safeStorage.getItem(STORAGE_KEY + '_client_id') || DEFAULT_CLIENT_ID;
 }
 function getGenesysRegion() {
-    return safeStorage.getItem(STORAGE_KEY + '_region') || DEFAULT_REGION;
+    return gcAuth.getConfig().region || safeStorage.getItem(STORAGE_KEY + '_region') || DEFAULT_REGION;
 }
 function getApiBase() {
     return `https://api.${getGenesysRegion()}`;
@@ -115,22 +123,8 @@ const state = {
 };
 
 // ============================================================
-// PKCE AUTH
+// PKCE AUTH (via shared GCAuth)
 // ============================================================
-function generateCodeVerifier() {
-    const arr = new Uint8Array(32);
-    crypto.getRandomValues(arr);
-    return btoa(String.fromCharCode(...arr))
-        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
-}
-
-async function generateCodeChallenge(verifier) {
-    const data = new TextEncoder().encode(verifier);
-    const hash = await crypto.subtle.digest('SHA-256', data);
-    return btoa(String.fromCharCode(...new Uint8Array(hash)))
-        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
-}
-
 function isInsideIframe() {
     try { return window.self !== window.top; }
     catch(e) { return true; }
@@ -149,130 +143,43 @@ async function onAuthenticatedInit() {
 }
 
 async function loginGenesys() {
-    const verifier  = generateCodeVerifier();
-    const challenge = await generateCodeChallenge(verifier);
-    safeStorage.setItem('pkce_verifier', verifier);
-    const url = `https://login.${getGenesysRegion()}/oauth/authorize`
-        + `?response_type=code`
-        + `&client_id=${encodeURIComponent(getGenesysClientId())}`
-        + `&redirect_uri=${encodeURIComponent(GENESYS_REDIRECT_URI)}`
-        + `&code_challenge=${challenge}`
-        + `&code_challenge_method=S256`;
-
-    // Se l'app è dentro un iframe (es. Genesys Cloud Apps), login.mypurecloud.*
-    // blocca il framing con CSP frame-ancestors 'none': apriamo una popup OAuth.
+    gcAuth.setConfig({ clientId: getGenesysClientId(), region: getGenesysRegion() });
     if (isInsideIframe()) {
-        const w = 520, h = 680;
-        const left = Math.round((screen.width - w) / 2);
-        const top  = Math.round((screen.height - h) / 2);
-        const popup = window.open(
-            url,
-            'genesys_oauth_popup',
-            `width=${w},height=${h},left=${left},top=${top},menubar=no,toolbar=no,status=no`
-        );
-        if (!popup || popup.closed) {
-            showToast('warn', 'Popup bloccato dal browser: consenti i popup per effettuare il login da Genesys Apps');
-        } else {
+        try {
             showToast('info', 'Completa il login nella finestra popup...');
+            await gcAuth.loginWithPopup();
+            await onAuthenticatedInit();
+        } catch(e) {
+            showToast('warn', e.message);
         }
         return;
     }
-
-    window.location.href = url;
-}
-
-window.addEventListener('message', async (e) => {
-    if (e.origin !== window.location.origin) return;
-    if (e.data?.type === 'genesys_oauth_code') {
-        if (e.data.error) {
-            showToast('error', 'Auth error: ' + (e.data.errorDescription || e.data.error));
-            return;
-        }
-        if (e.data.code && !state.isAuthenticated) {
-            showToast('info', 'Codice OAuth ricevuto, accesso in corso...');
-            const ok = await exchangeCodeForToken(e.data.code);
-            if (ok) {
-                await onAuthenticatedInit();
-            }
-        }
-    }
-});
-
-async function exchangeCodeForToken(code) {
-    const verifier = safeStorage.getItem('pkce_verifier');
-    if (!verifier) { showToast('error', 'PKCE verifier mancante – riprova'); return false; }
-    try {
-        const res = await fetch(`https://login.${getGenesysRegion()}/oauth/token`, {
-            method  : 'POST',
-            headers : { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body    : new URLSearchParams({
-                grant_type    : 'authorization_code',
-                code,
-                redirect_uri  : GENESYS_REDIRECT_URI,
-                client_id     : getGenesysClientId(),
-                code_verifier : verifier
-            })
-        });
-        const data = await res.json();
-        if (!data.access_token) throw new Error(data.error_description || 'Token non ricevuto');
-        safeStorage.setItem('genesys_token',        data.access_token);
-        safeStorage.setItem('genesys_token_expiry', Date.now() + (data.expires_in || 86400) * 1000);
-        safeStorage.removeItem('pkce_verifier');
-        return true;
-    } catch(e) {
-        showToast('error', '❌ Auth error: ' + e.message);
-        return false;
-    }
+    await gcAuth.loginWithRedirect();
 }
 
 async function checkGenesysAuth() {
-    const params           = new URLSearchParams(window.location.search);
-    const code             = params.get('code');
-    const error            = params.get('error');
-    const errorDescription = params.get('error_description');
-
-    if (code || error) {
-        window.history.replaceState({}, document.title, window.location.pathname);
-
-        // Se siamo nella popup aperta dall'iframe Genesys Apps, inoltra code/error all'iframe e chiudi
-        // (evita problemi di Storage Partitioning sul localStorage tra iframe cross-site e popup)
-        if (window.opener && !window.opener.closed) {
-            try {
-                window.opener.postMessage(
-                    { type: 'genesys_oauth_code', code, error, errorDescription },
-                    window.location.origin
-                );
-            } catch(err) { /* ignore */ }
-            window.close();
-            const app = document.getElementById('app');
-            if (app) {
-                app.innerHTML = `<div class="max-w-md mx-auto mt-20 bg-white shadow rounded-xl p-6 text-center">
-                    <p class="text-sm font-medium text-gray-700">${code ? '✅ Autenticazione completata! Puoi chiudere questa finestra.' : '❌ Errore: ' + (errorDescription || error)}</p>
-                </div>`;
+    try {
+        const cb = await gcAuth.handleCallback();
+        if (cb.handled) {
+            if (cb.isPopup) return;
+            if (cb.error) {
+                showToast('error', 'Auth error: ' + cb.error);
+                state.loading = false;
+                render();
+                return;
             }
-            return;
+            if (cb.token) {
+                await onAuthenticatedInit();
+                return;
+            }
         }
-
-        if (error) {
-            showToast('error', 'Auth error: ' + (errorDescription || error));
-            state.loading = false;
-            render();
-            return;
-        }
-
-        const ok = await exchangeCodeForToken(code);
-        if (!ok) { state.loading = false; render(); return; }
-        await onAuthenticatedInit();
-        return;
+    } catch(e) {
+        showToast('error', '❌ Auth error: ' + e.message);
     }
 
-    const token  = safeStorage.getItem('genesys_token');
-    const expiry = safeStorage.getItem('genesys_token_expiry');
-    if (token && expiry && Date.now() < parseInt(expiry)) {
+    if (gcAuth.isAuthenticated()) {
         await onAuthenticatedInit();
     } else {
-        safeStorage.removeItem('genesys_token');
-        safeStorage.removeItem('genesys_token_expiry');
         state.isAuthenticated = false;
         state.loading = false;
         render();
@@ -280,8 +187,7 @@ async function checkGenesysAuth() {
 }
 
 function doLogout() {
-    safeStorage.removeItem('genesys_token');
-    safeStorage.removeItem('genesys_token_expiry');
+    gcAuth.clearToken();
     state.isAuthenticated = false;
     state.datatables = [];
     state.currentTable = null;
@@ -295,7 +201,7 @@ function doLogout() {
 // API HELPERS
 // ============================================================
 async function apiFetch(path, opts = {}, retryCount = 0) {
-    const token = safeStorage.getItem('genesys_token');
+    const token = gcAuth.getToken();
     const url   = path.startsWith('http') ? path : getApiBase() + path;
     const res   = await fetch(url, {
         ...opts,
@@ -306,8 +212,7 @@ async function apiFetch(path, opts = {}, retryCount = 0) {
         }
     });
     if (res.status === 401) {
-        safeStorage.removeItem('genesys_token');
-        safeStorage.removeItem('genesys_token_expiry');
+        gcAuth.clearToken();
         state.isAuthenticated = false;
         showToast('error', 'Sessione scaduta, effettua nuovamente il login');
         render();
