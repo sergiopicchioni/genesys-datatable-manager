@@ -167,20 +167,16 @@ async function loginGenesys() {
 
 window.addEventListener('message', async (e) => {
     if (e.origin !== window.location.origin) return;
-    if (e.data?.type === 'genesys_oauth_done') {
-        if (e.data.ok && !state.isAuthenticated) {
-            await onAuthenticatedInit();
-        } else if (!e.data.ok) {
-            showToast('error', 'Autenticazione fallita nella finestra popup');
+    if (e.data?.type === 'genesys_oauth_code') {
+        if (e.data.error) {
+            showToast('error', 'Auth error: ' + (e.data.errorDescription || e.data.error));
+            return;
         }
-    }
-});
-
-window.addEventListener('storage', async (e) => {
-    if (e.key === 'genesys_token' && e.newValue && !state.isAuthenticated) {
-        const expiry = localStorage.getItem('genesys_token_expiry');
-        if (expiry && Date.now() < parseInt(expiry)) {
-            await onAuthenticatedInit();
+        if (e.data.code && !state.isAuthenticated) {
+            const ok = await exchangeCodeForToken(e.data.code);
+            if (ok) {
+                await onAuthenticatedInit();
+            }
         }
     }
 });
@@ -213,27 +209,41 @@ async function exchangeCodeForToken(code) {
 }
 
 async function checkGenesysAuth() {
-    const params = new URLSearchParams(window.location.search);
-    const code   = params.get('code');
-    if (code) {
-        const ok = await exchangeCodeForToken(code);
+    const params           = new URLSearchParams(window.location.search);
+    const code             = params.get('code');
+    const error            = params.get('error');
+    const errorDescription = params.get('error_description');
+
+    if (code || error) {
         window.history.replaceState({}, document.title, window.location.pathname);
 
-        // Se siamo nella popup aperta dall'iframe Genesys Apps, notifica e chiudi
+        // Se siamo nella popup aperta dall'iframe Genesys Apps, inoltra code/error all'iframe e chiudi
+        // (evita problemi di Storage Partitioning sul localStorage tra iframe cross-site e popup)
         if (window.opener && !window.opener.closed) {
             try {
-                window.opener.postMessage({ type: 'genesys_oauth_done', ok }, window.location.origin);
+                window.opener.postMessage(
+                    { type: 'genesys_oauth_code', code, error, errorDescription },
+                    window.location.origin
+                );
             } catch(err) { /* ignore */ }
             window.close();
             const app = document.getElementById('app');
             if (app) {
                 app.innerHTML = `<div class="max-w-md mx-auto mt-20 bg-white shadow rounded-xl p-6 text-center">
-                    <p class="text-sm font-medium text-gray-700">${ok ? '✅ Autenticazione completata! Puoi chiudere questa finestra.' : '❌ Errore di autenticazione.'}</p>
+                    <p class="text-sm font-medium text-gray-700">${code ? '✅ Autenticazione completata! Puoi chiudere questa finestra.' : '❌ Errore: ' + (errorDescription || error)}</p>
                 </div>`;
             }
             return;
         }
 
+        if (error) {
+            showToast('error', 'Auth error: ' + (errorDescription || error));
+            state.loading = false;
+            render();
+            return;
+        }
+
+        const ok = await exchangeCodeForToken(code);
         if (!ok) { state.loading = false; render(); return; }
         await onAuthenticatedInit();
         return;
