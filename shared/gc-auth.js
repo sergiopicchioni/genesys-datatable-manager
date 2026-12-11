@@ -87,6 +87,16 @@
       return { appSaved, globalSaved };
     }
 
+    function persistConfig(nextApp, globalSaved) {
+      safeSet('localStorage', cfgKey, JSON.stringify(nextApp));
+      // Condividi clientId e region globalmente tra le demo se valorizzati
+      const nextGlobal = {
+        clientId: nextApp.clientId || globalSaved.clientId || '',
+        region: nextApp.region || globalSaved.region || ''
+      };
+      safeSet('localStorage', GLOBAL_CFG_KEY, JSON.stringify(nextGlobal));
+    }
+
     function getConfig() {
       const url = readUrlOverrides();
       const { appSaved, globalSaved } = loadSaved();
@@ -97,11 +107,7 @@
 
       // Se arriva clientId o region via URL, salvalo subito così sopravvive al redirect OAuth
       if (url.clientId || url.region || url.scope) {
-        setConfig({
-          clientId,
-          region,
-          scope
-        });
+        persistConfig({ clientId, region, scope }, globalSaved);
       }
 
       return {
@@ -121,14 +127,7 @@
         region: partial.region !== undefined ? String(partial.region).trim() : (appSaved.region || ''),
         scope: partial.scope !== undefined ? String(partial.scope).trim() : (appSaved.scope || '')
       };
-      safeSet('localStorage', cfgKey, JSON.stringify(nextApp));
-
-      // Condividi clientId e region globalmente tra le demo se valorizzati
-      const nextGlobal = {
-        clientId: nextApp.clientId || globalSaved.clientId || '',
-        region: nextApp.region || globalSaved.region || ''
-      };
-      safeSet('localStorage', GLOBAL_CFG_KEY, JSON.stringify(nextGlobal));
+      persistConfig(nextApp, globalSaved);
       return getConfig();
     }
 
