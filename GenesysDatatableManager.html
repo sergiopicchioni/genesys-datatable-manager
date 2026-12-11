@@ -180,6 +180,16 @@ async function checkGenesysAuth() {
     if (gcAuth.isAuthenticated()) {
         await onAuthenticatedInit();
     } else {
+        if (gcAuth.isInsideIframe()) {
+            const auto = await gcAuth.autoLoginIfIframe();
+            if (auto.token) {
+                await onAuthenticatedInit();
+                return;
+            }
+            if (auto.error) {
+                showToast('warn', auto.error);
+            }
+        }
         state.isAuthenticated = false;
         state.loading = false;
         render();
