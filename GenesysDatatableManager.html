@@ -59,8 +59,10 @@
 // ============================================================
 const DEFAULT_CLIENT_ID    = '3f58b8d4-f9e5-4107-a51b-84f8cc913af3';
 const DEFAULT_REGION       = 'mypurecloud.ie';
-const GENESYS_REDIRECT_URI = window.location.origin + window.location.pathname;
-const STORAGE_KEY          = 'genesys_dt_admin';
+const GENESYS_REDIRECT_URI  = window.location.origin + window.location.pathname;
+const STORAGE_KEY           = 'genesys_dt_admin';
+const SCHEMA_DATATABLE_NAME = '_DBManager_Schemas';
+const SCHEMA_CHUNK_SIZE     = 3800;
 
 const _memStorage = {};
 const safeStorage = {
@@ -119,7 +121,12 @@ const state = {
     toasts           : [],
     loading          : true,
     csvPreview       : null,
-    rowsLoading      : false
+    rowsLoading      : false,
+    schemaTable      : null,
+    remoteSchemaKeys : {},
+    dirtySchemas     : JSON.parse(safeStorage.getItem(STORAGE_KEY + '_dirty_schemas') || '{}'),
+    schemaSyncing    : false,
+    schemaSyncError  : null
 };
 
 // ============================================================
@@ -134,7 +141,12 @@ async function onAuthenticatedInit() {
     state.isAuthenticated = true;
     state.loading = true;
     render();
-    try { await loadDatatables(); } catch(e) { showToast('error', 'Errore datatables: ' + e.message); }
+    try {
+        await loadDatatables();
+        await loadSchemasFromDatatable();
+    } catch(e) {
+        showToast('error', 'Errore datatables: ' + e.message);
+    }
     if (state.isAuthenticated) {
         for (const cfg of state.cacheConfigs) {
             refreshCacheEndpoint(cfg.endpoint, cfg.label, false).catch(() => {});
@@ -206,6 +218,10 @@ function doLogout() {
     state.currentTableDef = null;
     state.rows = [];
     state.pendingRows = {};
+    state.schemaTable = null;
+    state.remoteSchemaKeys = {};
+    state.schemaSyncing = false;
+    state.schemaSyncError = null;
     render();
 }
 
@@ -248,7 +264,9 @@ async function apiFetch(path, opts = {}, retryCount = 0) {
     }
     if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.message || res.statusText);
+        const error = new Error(err.message || res.statusText);
+        error.status = res.status;
+        throw error;
     }
     if (res.status === 204) return null;
     return res.json();
@@ -447,6 +465,7 @@ function clearValidationType(colName, newType = null) {
     }
 
     state.schemas[tableId][colName] = col;
+    state.dirtySchemas[tableId] = true;
     saveState();
     render();
 }
@@ -589,25 +608,392 @@ function getCacheOptions(endpoint) {
 }
 
 // ============================================================
-// STATE PERSISTENCE
+// STATE PERSISTENCE & SCHEMA CLOUD SYNC (Genesys Datatable)
 // ============================================================
 function saveState() {
-    safeStorage.setItem(STORAGE_KEY + '_schemas',      JSON.stringify(state.schemas));
-    safeStorage.setItem(STORAGE_KEY + '_caches',       JSON.stringify(state.caches));
-    safeStorage.setItem(STORAGE_KEY + '_cacheconfigs', JSON.stringify(state.cacheConfigs));
+    safeStorage.setItem(STORAGE_KEY + '_schemas',       JSON.stringify(state.schemas));
+    safeStorage.setItem(STORAGE_KEY + '_dirty_schemas', JSON.stringify(state.dirtySchemas));
+    safeStorage.setItem(STORAGE_KEY + '_caches',        JSON.stringify(state.caches));
+    safeStorage.setItem(STORAGE_KEY + '_cacheconfigs',  JSON.stringify(state.cacheConfigs));
 }
 
-function saveSchema(tableId, schema) {
-    // Pulisce _activeType prima di salvare
-    const clean = JSON.parse(JSON.stringify(schema));
+function escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function cleanSchemaObject(schema) {
+    const clean = JSON.parse(JSON.stringify(schema || {}));
     for (const col in clean) {
-        if (clean[col].rules?._activeType) {
+        if (clean[col]?.rules?._activeType) {
             delete clean[col].rules._activeType;
         }
     }
-    state.schemas[tableId] = clean;
+    return clean;
+}
+
+function schemaHasConfig(schema) {
+    if (!schema || typeof schema !== 'object') return false;
+    return Object.values(schema).some(col => {
+        const rules = col?.rules || {};
+        return Object.keys(rules).some(k => k !== '_activeType' && rules[k] !== undefined && rules[k] !== null && rules[k] !== false);
+    });
+}
+
+function findSchemaTable() {
+    return state.datatables.find(dt => dt.name === SCHEMA_DATATABLE_NAME) || null;
+}
+
+function getSchemaTableColumns(dt) {
+    const props = dt?.schema?.properties || {};
+    const entries = Object.entries(props);
+    const keyEntry = entries.find(([name, def]) => def['$key'] === true || name === 'key');
+    const keyCol = keyEntry ? keyEntry[0] : 'key';
+    const jsonCol = props.schemaJson
+        ? 'schemaJson'
+        : (entries.find(([name, def]) => name !== keyCol && def.type === 'string')?.[0] || 'schemaJson');
+    const updatedCol = props.updatedAt ? 'updatedAt' : null;
+    return { keyCol, jsonCol, updatedCol };
+}
+
+function syncSchemaWithTableColumns(tableId) {
+    const cols = getTableColumns();
+    if (!cols.length) return false;
+
+    const existing = state.schemas[tableId];
+    if (!existing) {
+        const auto = {};
+        cols.forEach(c => {
+            auto[c.name] = {
+                type  : c.type,
+                rules : c.key ? { required: true } : {}
+            };
+        });
+        state.schemas[tableId] = auto;
+        saveState();
+        return true;
+    }
+
+    let changed = false;
+    const merged = {};
+    cols.forEach(c => {
+        const prev = existing[c.name];
+        if (prev) {
+            const copy = JSON.parse(JSON.stringify(prev));
+            if (copy.type !== c.type) {
+                copy.type = c.type;
+                changed = true;
+            }
+            if (!copy.rules) copy.rules = {};
+            if (c.key && !copy.rules.required) {
+                copy.rules.required = true;
+                changed = true;
+            }
+            merged[c.name] = copy;
+        } else {
+            merged[c.name] = {
+                type  : c.type,
+                rules : c.key ? { required: true } : {}
+            };
+            changed = true;
+        }
+    });
+
+    if (Object.keys(existing).length !== Object.keys(merged).length) {
+        changed = true;
+    }
+
+    if (changed) {
+        state.schemas[tableId] = merged;
+        saveState();
+    }
+    return changed;
+}
+
+async function upsertSchemaTableRow(dtId, rowKey, body, existsHint = false) {
+    const encodedKey = encodeURIComponent(rowKey);
+    if (existsHint) {
+        try {
+            return await apiFetch(`/api/v2/flows/datatables/${dtId}/rows/${encodedKey}`, {
+                method : 'PUT',
+                body   : JSON.stringify(body)
+            });
+        } catch (err) {
+            if (err.status !== 404) throw err;
+            return await apiFetch(`/api/v2/flows/datatables/${dtId}/rows`, {
+                method : 'POST',
+                body   : JSON.stringify(body)
+            });
+        }
+    }
+    try {
+        return await apiFetch(`/api/v2/flows/datatables/${dtId}/rows`, {
+            method : 'POST',
+            body   : JSON.stringify(body)
+        });
+    } catch (err) {
+        if (err.status !== 409) throw err;
+        return await apiFetch(`/api/v2/flows/datatables/${dtId}/rows/${encodedKey}`, {
+            method : 'PUT',
+            body   : JSON.stringify(body)
+        });
+    }
+}
+
+async function loadSchemasFromDatatable(force = false) {
+    const dt = findSchemaTable();
+    state.schemaTable = dt;
+    state.schemaSyncError = null;
+
+    if (!dt) {
+        state.remoteSchemaKeys = {};
+        return { found: false, loaded: 0 };
+    }
+
+    state.schemaSyncing = true;
+    try {
+        const { keyCol, jsonCol, updatedCol } = getSchemaTableColumns(dt);
+        const rows = await apiFetchAll(`/api/v2/flows/datatables/${dt.id}/rows?showbrief=false`, 'entities', 500);
+
+        const rowMap = {};
+        for (const r of rows) {
+            const k = r[keyCol];
+            if (k) rowMap[k] = r;
+        }
+
+        const remoteKeys = {};
+        let loadedCount = 0;
+
+        for (const [k, row] of Object.entries(rowMap)) {
+            if (/^[^#]+#\d+$/.test(k)) continue;
+            const raw = row[jsonCol];
+            if (typeof raw !== 'string' || !raw.trim()) continue;
+
+            let jsonStr = raw;
+            let chunkCount = 1;
+
+            const chunkMatch = raw.match(/^__CHUNKS__:(\d+):([\s\S]*)$/);
+            if (chunkMatch) {
+                const total = parseInt(chunkMatch[1], 10);
+                chunkCount = total;
+                const parts = [chunkMatch[2]];
+                let missing = false;
+                for (let i = 1; i < total; i++) {
+                    const chunkRow = rowMap[`${k}#${i}`];
+                    if (!chunkRow || typeof chunkRow[jsonCol] !== 'string') {
+                        missing = true;
+                        break;
+                    }
+                    parts.push(chunkRow[jsonCol]);
+                }
+                if (missing) {
+                    console.warn(`Schema ${k}: chunk mancanti su ${SCHEMA_DATATABLE_NAME}`);
+                    continue;
+                }
+                jsonStr = parts.join('');
+            }
+
+            try {
+                const parsed = JSON.parse(jsonStr);
+                if (parsed && typeof parsed === 'object') {
+                    remoteKeys[k] = {
+                        updatedAt : updatedCol ? (row[updatedCol] || null) : null,
+                        chunks    : chunkCount
+                    };
+                    if (force || !state.dirtySchemas[k] || !state.schemas[k]) {
+                        state.schemas[k] = parsed;
+                        delete state.dirtySchemas[k];
+                    }
+                    loadedCount++;
+                }
+            } catch (err) {
+                console.warn(`Errore parsing schema per ${k}:`, err);
+            }
+        }
+
+        state.remoteSchemaKeys = remoteKeys;
+        saveState();
+        return { found: true, loaded: loadedCount };
+    } catch (err) {
+        state.schemaSyncError = err.message;
+        showToast('warn', `⚠️ Impossibile leggere ${SCHEMA_DATATABLE_NAME}: ${err.message}`);
+        return { found: true, loaded: 0, error: err.message };
+    } finally {
+        state.schemaSyncing = false;
+    }
+}
+
+async function createSchemaDatatable() {
+    const payload = {
+        name        : SCHEMA_DATATABLE_NAME,
+        description : 'Archivio schemi di validazione per Genesys Cloud Datatable Manager (non eliminare)',
+        schema      : {
+            $schema              : 'http://json-schema.org/draft-04/schema#',
+            title                : SCHEMA_DATATABLE_NAME,
+            type                 : 'object',
+            properties           : {
+                key : {
+                    $id          : '/properties/key',
+                    type         : 'string',
+                    title        : 'Table ID',
+                    minLength    : 1,
+                    maxLength    : 256,
+                    displayOrder : 0
+                },
+                schemaJson : {
+                    $id          : '/properties/schemaJson',
+                    type         : 'string',
+                    title        : 'Schema JSON',
+                    displayOrder : 1
+                },
+                updatedAt : {
+                    $id          : '/properties/updatedAt',
+                    type         : 'string',
+                    title        : 'Updated At',
+                    displayOrder : 2
+                }
+            },
+            required             : ['key'],
+            additionalProperties : false
+        }
+    };
+
+    const created = await apiFetch('/api/v2/flows/datatables', {
+        method : 'POST',
+        body   : JSON.stringify(payload)
+    });
+    await loadDatatables();
+    state.schemaTable = findSchemaTable() || created;
+    return state.schemaTable;
+}
+
+async function saveSchemaToDatatable(tableId, cleanSchema) {
+    if (!state.schemaTable) return false;
+    const dt = state.schemaTable;
+    const { keyCol, jsonCol, updatedCol } = getSchemaTableColumns(dt);
+    const prevChunks = state.remoteSchemaKeys[tableId]?.chunks || 0;
+    const nowIso     = new Date().toISOString();
+
+    const jsonStr = JSON.stringify(cleanSchema);
+    const parts   = [];
+    if (jsonStr.length <= SCHEMA_CHUNK_SIZE) {
+        parts.push(jsonStr);
+    } else {
+        for (let i = 0; i < jsonStr.length; i += SCHEMA_CHUNK_SIZE) {
+            parts.push(jsonStr.slice(i, i + SCHEMA_CHUNK_SIZE));
+        }
+        parts[0] = `__CHUNKS__:${parts.length}:${parts[0]}`;
+    }
+
+    for (let i = 0; i < parts.length; i++) {
+        const rowKey = i === 0 ? tableId : `${tableId}#${i}`;
+        const body = {
+            [keyCol]  : rowKey,
+            [jsonCol] : parts[i]
+        };
+        if (updatedCol) body[updatedCol] = nowIso;
+        await upsertSchemaTableRow(dt.id, rowKey, body, i < prevChunks);
+    }
+
+    for (let i = parts.length; i < prevChunks; i++) {
+        const oldKey = `${tableId}#${i}`;
+        try {
+            await deleteRow(dt.id, oldKey);
+        } catch (err) {
+            if (err.status !== 404) console.warn('Cleanup chunk fallito:', oldKey, err);
+        }
+    }
+
+    state.remoteSchemaKeys[tableId] = { updatedAt: nowIso, chunks: parts.length };
+    delete state.dirtySchemas[tableId];
+    return true;
+}
+
+async function deleteSchemaFromDatatable(tableId) {
+    if (state.schemaTable && state.remoteSchemaKeys[tableId]) {
+        const dt = state.schemaTable;
+        const chunks = state.remoteSchemaKeys[tableId].chunks || 1;
+        for (let i = 0; i < chunks; i++) {
+            const rowKey = i === 0 ? tableId : `${tableId}#${i}`;
+            try {
+                await deleteRow(dt.id, rowKey);
+            } catch (err) {
+                if (err.status !== 404) throw err;
+            }
+        }
+        delete state.remoteSchemaKeys[tableId];
+    }
+    delete state.schemas[tableId];
+    delete state.dirtySchemas[tableId];
     saveState();
-    showToast('success', '✅ Schema salvato');
+}
+
+function getPendingLocalSchemaIds() {
+    const validIds = new Set(
+        state.datatables
+            .filter(dt => dt.name !== SCHEMA_DATATABLE_NAME)
+            .map(dt => dt.id)
+    );
+    return Object.keys(state.schemas).filter(id => {
+        if (!validIds.has(id)) return false;
+        if (state.dirtySchemas[id]) return true;
+        if (!state.remoteSchemaKeys[id] && schemaHasConfig(state.schemas[id])) return true;
+        return false;
+    });
+}
+
+async function syncPendingSchemasToDatatable(ids = null) {
+    if (!state.schemaTable) return { ok: 0, fail: 0 };
+    const targets = ids || getPendingLocalSchemaIds();
+    if (!targets.length) return { ok: 0, fail: 0 };
+
+    state.schemaSyncing = true;
+    let ok = 0, fail = 0;
+    try {
+        for (const tableId of targets) {
+            try {
+                const clean = cleanSchemaObject(state.schemas[tableId]);
+                state.schemas[tableId] = clean;
+                await saveSchemaToDatatable(tableId, clean);
+                ok++;
+            } catch (err) {
+                fail++;
+                console.error(`Errore sync schema ${tableId}:`, err);
+            }
+        }
+        saveState();
+    } finally {
+        state.schemaSyncing = false;
+    }
+    return { ok, fail };
+}
+
+async function saveSchema(tableId, schema) {
+    const clean = cleanSchemaObject(schema);
+    state.schemas[tableId] = clean;
+
+    if (state.schemaTable) {
+        try {
+            await saveSchemaToDatatable(tableId, clean);
+            saveState();
+            showToast('success', `✅ Schema salvato su ${SCHEMA_DATATABLE_NAME} e localStorage`);
+            return true;
+        } catch (err) {
+            state.dirtySchemas[tableId] = true;
+            saveState();
+            showToast('warn', `⚠️ Salvato solo in localStorage (errore cloud: ${err.message})`);
+            return false;
+        }
+    }
+
+    delete state.dirtySchemas[tableId];
+    saveState();
+    showToast('success', '✅ Schema salvato in localStorage');
+    return true;
 }
 
 
@@ -997,6 +1383,60 @@ function buildTabs() {
 // ============================================================
 // DATATABLES PAGE
 // ============================================================
+function buildSchemaCloudBanner() {
+    if (state.schemaTable) {
+        const remoteCount = Object.keys(state.remoteSchemaKeys).length;
+        const pendingIds  = getPendingLocalSchemaIds();
+        const errHtml     = state.schemaSyncError
+            ? `<span class="text-xs text-red-600 ml-2">(${escapeHtml(state.schemaSyncError)})</span>`
+            : '';
+
+        return `
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3
+                        bg-blue-50 border border-blue-200 rounded-xl">
+                <div class="flex items-center gap-2 flex-wrap text-xs text-blue-900">
+                    <span>☁️</span>
+                    <span>
+                        Schemi sincronizzati su Datatable
+                        <strong class="font-mono">${SCHEMA_DATATABLE_NAME}</strong>
+                        <span class="text-blue-700">(${remoteCount} su Cloud)</span>
+                    </span>
+                    ${errHtml}
+                </div>
+                <div class="flex items-center gap-2 flex-wrap">
+                    ${pendingIds.length > 0 ? `
+                        <button data-action="sync-all-schemas"
+                            class="text-xs px-3 py-1.5 bg-amber-500 text-white font-medium
+                                   rounded-lg hover:bg-amber-600 transition whitespace-nowrap">
+                            ⬆️ Pubblica ${pendingIds.length} ${pendingIds.length === 1 ? 'schema' : 'schemi'} su Cloud
+                        </button>` : ''}
+                    <button data-action="reload-schemas"
+                        class="text-xs px-3 py-1.5 bg-white text-blue-700 border border-blue-200
+                               rounded-lg hover:bg-blue-100 transition whitespace-nowrap">
+                        🔄 Ricarica Schemi
+                    </button>
+                </div>
+            </div>`;
+    }
+
+    return `
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3
+                    bg-amber-50 border border-amber-200 rounded-xl">
+            <div class="text-xs text-amber-900">
+                <span class="font-semibold">💾 Schemi salvati solo in localStorage.</span>
+                <span class="text-amber-800">
+                    Crea la Datatable dedicata <code class="font-mono bg-amber-100 px-1 rounded">${SCHEMA_DATATABLE_NAME}</code>
+                    su Genesys Cloud per condividerli con tutto il team.
+                </span>
+            </div>
+            <button data-action="create-schema-table"
+                class="text-xs px-3 py-1.5 bg-amber-600 text-white font-medium rounded-lg
+                       hover:bg-amber-700 transition whitespace-nowrap">
+                ☁️ Crea Datatable Schemi su Genesys
+            </button>
+        </div>`;
+}
+
 function buildDatatablesPage() {
     const filtered = state.datatables.filter(dt =>
         dt.name.toLowerCase().includes(state.dtSearchTerm.toLowerCase())
@@ -1004,6 +1444,8 @@ function buildDatatablesPage() {
 
     return `
         <div class="space-y-4">
+            ${buildSchemaCloudBanner()}
+
             <!-- toolbar -->
             <div class="flex flex-col sm:flex-row gap-3">
                 <div class="relative flex-1">
@@ -1011,7 +1453,7 @@ function buildDatatablesPage() {
                     <input id="dt-search"
                         type="text"
                         placeholder="Cerca datatable..."
-                        value="${state.dtSearchTerm}"
+                        value="${escapeHtml(state.dtSearchTerm)}"
                         class="w-full pl-9 pr-4 py-2 border border-gray-300 rounded-lg text-sm
                                focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
                 </div>
@@ -1052,9 +1494,12 @@ function buildDatatablesPage() {
 }
 
 function buildDatatableRow(dt) {
-    const hasSchema  = !!state.schemas[dt.id];
-    const props       = dt.schema?.properties || {};
-    const colCount   = dt.schema?.properties
+    const isSchemaTable = dt.name === SCHEMA_DATATABLE_NAME;
+    const hasSchema     = !!state.schemas[dt.id];
+    const isRemote      = !!state.remoteSchemaKeys[dt.id];
+    const isDirty       = !!state.dirtySchemas[dt.id];
+    const props         = dt.schema?.properties || {};
+    const colCount      = dt.schema?.properties
         ? Object.keys(dt.schema.properties).length
         : '—';
 // Trova il campo key
@@ -1067,12 +1512,57 @@ function buildDatatableRow(dt) {
 
     const description = dt.description || '';
 
+    let schemaBadgeHtml;
+    if (isSchemaTable) {
+        schemaBadgeHtml = `
+            <span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
+                         bg-blue-50 text-blue-700 rounded-full border border-blue-200">
+                ⚙️ Archivio Schemi
+            </span>`;
+    } else if (state.schemaTable) {
+        if (isDirty) {
+            schemaBadgeHtml = `
+                <span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
+                             bg-amber-50 text-amber-700 rounded-full border border-amber-200">
+                    🟡 Modificato (locale)
+                </span>`;
+        } else if (isRemote) {
+            schemaBadgeHtml = `
+                <span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
+                             bg-green-50 text-green-700 rounded-full border border-green-200">
+                    ☁️ Su Genesys
+                </span>`;
+        } else if (hasSchema && schemaHasConfig(state.schemas[dt.id])) {
+            schemaBadgeHtml = `
+                <span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
+                             bg-amber-50 text-amber-700 rounded-full border border-amber-200">
+                    💾 Solo locale
+                </span>`;
+        } else {
+            schemaBadgeHtml = `
+                <span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
+                             bg-yellow-50 text-yellow-700 rounded-full border border-yellow-200">
+                    ⚠️ Non configurato
+                </span>`;
+        }
+    } else {
+        schemaBadgeHtml = hasSchema
+            ? `<span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
+                           bg-green-50 text-green-700 rounded-full border border-green-200">
+                   ✅ Configurato (locale)
+               </span>`
+            : `<span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
+                           bg-yellow-50 text-yellow-700 rounded-full border border-yellow-200">
+                   ⚠️ Non configurato
+               </span>`;
+    }
+
     return `
-        <tr class="hover:bg-gray-50 transition">
+        <tr class="hover:bg-gray-50 transition ${isSchemaTable ? 'bg-blue-50/30' : ''}">
             <td class="px-4 py-3">
-                <div class="font-medium text-gray-900 text-sm">${dt.name}</div>
+                <div class="font-medium text-gray-900 text-sm">${escapeHtml(dt.name)}</div>
                 ${description
-                    ? `<div class="text-xs text-gray-400 mt-0.5">${description}</div>`
+                    ? `<div class="text-xs text-gray-400 mt-0.5">${escapeHtml(description)}</div>`
                     : ''}
             </td>
             <td class="px-4 py-3 text-sm text-gray-500 hidden md:table-cell">
@@ -1084,28 +1574,20 @@ function buildDatatableRow(dt) {
             <td class="px-4 py-3 hidden lg:table-cell">
                 <span class="text-xs px-2 py-0.5 bg-yellow-50 text-yellow-700
                              border border-yellow-200 rounded-full font-mono">
-                    🔑 ${keyName}
+                    🔑 ${escapeHtml(keyName)}
                 </span>
             </td>
             <td class="px-4 py-3">
-                ${hasSchema
-                    ? `<span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
-                                   bg-green-50 text-green-700 rounded-full border border-green-200">
-                           ✅ Configurato
-                       </span>`
-                    : `<span class="inline-flex items-center gap-1 text-xs px-2 py-0.5
-                                   bg-yellow-50 text-yellow-700 rounded-full border border-yellow-200">
-                           ⚠️ Non configurato
-                       </span>`
-                }
+                ${schemaBadgeHtml}
             </td>
             <td class="px-4 py-3 text-right">
                 <div class="flex items-center justify-end gap-2">
-                    <button data-action="open-schema" data-value="${dt.id}"
-                        class="text-xs px-3 py-1.5 text-purple-600 hover:bg-purple-50
-                               border border-purple-200 rounded-lg transition">
-                        🔧 Schema
-                    </button>
+                    ${!isSchemaTable ? `
+                        <button data-action="open-schema" data-value="${dt.id}"
+                            class="text-xs px-3 py-1.5 text-purple-600 hover:bg-purple-50
+                                   border border-purple-200 rounded-lg transition">
+                            🔧 Schema
+                        </button>` : ''}
                     <button data-action="open-editor" data-value="${dt.id}"
                         class="text-xs px-3 py-1.5 text-blue-600 hover:bg-blue-50
                                border border-blue-200 rounded-lg transition">
@@ -1209,21 +1691,46 @@ function buildSchemaPage() {
     }
 
     const cols      = getTableColumns();
-    const schema    = state.schemas[state.currentTable.id] || {};
     const tableId   = state.currentTable.id;
+    const schema    = state.schemas[tableId] || {};
+    const isRemote  = !!state.remoteSchemaKeys[tableId];
+    const isDirty   = !!state.dirtySchemas[tableId];
+
+    let syncBadge;
+    if (state.schemaTable) {
+        if (isDirty) {
+            syncBadge = `<span id="schema-sync-badge" class="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full border bg-amber-50 text-amber-700 border-amber-200">🟡 Modifiche locali non ancora salvate su Cloud</span>`;
+        } else if (isRemote) {
+            syncBadge = `<span id="schema-sync-badge" class="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full border bg-green-50 text-green-700 border-green-200">☁️ Sincronizzato su ${SCHEMA_DATATABLE_NAME}</span>`;
+        } else {
+            syncBadge = `<span id="schema-sync-badge" class="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full border bg-gray-50 text-gray-600 border-gray-200">💾 Non ancora salvato su ${SCHEMA_DATATABLE_NAME}</span>`;
+        }
+    } else {
+        syncBadge = `<span id="schema-sync-badge" class="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full border bg-amber-50 text-amber-700 border-amber-200">💾 Solo localStorage</span>`;
+    }
 
     return `
         <div class="space-y-4">
             <!-- header -->
-            <div class="flex items-center justify-between">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                    <h2 class="text-lg font-bold text-gray-900">${state.currentTable.name}</h2>
+                    <div class="flex items-center gap-2 flex-wrap">
+                        <h2 class="text-lg font-bold text-gray-900">${escapeHtml(state.currentTable.name)}</h2>
+                        ${syncBadge}
+                    </div>
                     <p class="text-xs text-gray-400 mt-0.5">Definisci le regole di validazione per ogni colonna</p>
                 </div>
-                <button data-action="save-schema"
-                    class="px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 transition">
-                    💾 Salva Schema
-                </button>
+                <div class="flex items-center gap-2">
+                    ${(state.schemas[tableId] || isRemote) ? `
+                        <button data-action="delete-schema"
+                            class="px-3 py-2 text-red-600 hover:bg-red-50 border border-red-200 text-sm font-medium rounded-lg transition">
+                            🗑️ Reset
+                        </button>` : ''}
+                    <button data-action="save-schema"
+                        class="px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 transition">
+                        ${state.schemaTable ? '☁️ Salva Schema' : '💾 Salva Schema'}
+                    </button>
+                </div>
             </div>
 
             <!-- colonne -->
@@ -2512,7 +3019,14 @@ function updateSchemaRule(colName, ruleName, value) {
     if (colDef) col.type = colDef.type;
 
     state.schemas[tableId][colName] = col;
+    state.dirtySchemas[tableId] = true;
     saveState();
+
+    const badge = document.getElementById('schema-sync-badge');
+    if (badge && state.schemaTable) {
+        badge.className = 'inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full border bg-amber-50 text-amber-700 border-amber-200';
+        badge.textContent = '🟡 Modifiche locali non ancora salvate su Cloud';
+    }
 }
 
 
@@ -2689,6 +3203,7 @@ async function handleAction(action, value, e) {
             showToast('info', '🔄 Aggiornamento datatables...');
             try {
                 await loadDatatables();
+                await loadSchemasFromDatatable();
                 showToast('success', `✅ ${state.datatables.length} datatables caricate`);
                 render();
             } catch(err) {
@@ -2696,21 +3211,64 @@ async function handleAction(action, value, e) {
             }
             break;
 
+        case 'create-schema-table':
+            if (state.schemaSyncing) break;
+            if (!confirm(`Creare la datatable "${SCHEMA_DATATABLE_NAME}" su Genesys Cloud per salvare e condividere gli schemi?`)) break;
+            showToast('info', `☁️ Creazione ${SCHEMA_DATATABLE_NAME}...`);
+            try {
+                await createSchemaDatatable();
+                const pendingIds = getPendingLocalSchemaIds();
+                if (pendingIds.length > 0) {
+                    const res = await syncPendingSchemasToDatatable(pendingIds);
+                    showToast('success', `✅ Creata ${SCHEMA_DATATABLE_NAME} e pubblicati ${res.ok} schemi locali`);
+                } else {
+                    showToast('success', `✅ Datatable ${SCHEMA_DATATABLE_NAME} creata su Genesys Cloud`);
+                }
+                render();
+            } catch(err) {
+                showToast('error', `Errore creazione ${SCHEMA_DATATABLE_NAME}: ` + err.message);
+            }
+            break;
+
+        case 'reload-schemas':
+            if (state.schemaSyncing) break;
+            if (Object.keys(state.dirtySchemas).length > 0) {
+                if (!confirm('Ci sono modifiche locali non ancora salvate su Cloud. Ricaricare comunque gli schemi da Genesys Cloud?')) break;
+            }
+            showToast('info', `🔄 Caricamento schemi da ${SCHEMA_DATATABLE_NAME}...`);
+            try {
+                await loadDatatables();
+                const res = await loadSchemasFromDatatable(true);
+                showToast('success', `✅ Caricati ${res.loaded} schemi da ${SCHEMA_DATATABLE_NAME}`);
+                render();
+            } catch(err) {
+                showToast('error', 'Errore ricaricamento schemi: ' + err.message);
+            }
+            break;
+
+        case 'sync-all-schemas': {
+            if (state.schemaSyncing) break;
+            const pendingIds = getPendingLocalSchemaIds();
+            if (!pendingIds.length) {
+                showToast('info', 'Tutti gli schemi locali sono già sincronizzati');
+                break;
+            }
+            showToast('info', `☁️ Pubblicazione di ${pendingIds.length} schemi su ${SCHEMA_DATATABLE_NAME}...`);
+            const res = await syncPendingSchemasToDatatable(pendingIds);
+            showToast(res.fail === 0 ? 'success' : 'warn',
+                `Sync completato: ${res.ok} OK` + (res.fail > 0 ? `, ${res.fail} errori` : ''));
+            render();
+            break;
+        }
+
         case 'open-schema':
             try {
                 state.currentTable   = state.datatables.find(dt => dt.id === value);
                 state.currentTableDef = null;
                 state.activeTab      = 'schema';
                 render();
-                const def = await loadTableDef(value);
-                // Inizializza schema locale se non esiste
-                if (!state.schemas[value]) {
-                    const cols = getTableColumns();
-                    const auto = {};
-                    cols.forEach(c => { auto[c.name] = { type: c.type, rules: {} }; });
-                    state.schemas[value] = auto;
-                    saveState();
-                }
+                await loadTableDef(value);
+                syncSchemaWithTableColumns(value);
                 render();
             } catch(err) {
                 showToast('error', 'Errore caricamento schema: ' + err.message);
@@ -2743,8 +3301,23 @@ async function handleAction(action, value, e) {
         case 'save-schema': {
             const tableId = state.currentTable?.id;
             if (!tableId) break;
-            saveSchema(tableId, state.schemas[tableId] || {});
-            showToast('success', '✅ Schema salvato in localStorage');
+            await saveSchema(tableId, state.schemas[tableId] || {});
+            render();
+            break;
+        }
+
+        case 'delete-schema': {
+            const tableId = state.currentTable?.id;
+            if (!tableId) break;
+            if (!confirm(`Eliminare lo schema di validazione per "${state.currentTable.name}"?`)) break;
+            try {
+                await deleteSchemaFromDatatable(tableId);
+                syncSchemaWithTableColumns(tableId);
+                showToast('info', '🗑️ Schema resettato');
+                render();
+            } catch(err) {
+                showToast('error', 'Errore eliminazione schema: ' + err.message);
+            }
             break;
         }
 
